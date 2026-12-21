@@ -27,6 +27,8 @@
 #define LV_USE_SWITCH 1
 #define LV_USE_CANVAS 1
 #define LV_USE_LIST 1
+#define LV_USE_TEXTAREA 1
+#define LV_USE_KEYBOARD 1
 
 #endif
 #endif
