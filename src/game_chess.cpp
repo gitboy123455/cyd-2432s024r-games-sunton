@@ -3,8 +3,9 @@
 
 static char chess_board[64];
 static int chess_sel = -1;
-static lv_obj_t* chess_cells[64];
+static lv_obj_t* chess_canvas = nullptr;
 static lv_obj_t* chess_status = nullptr;
+static lv_color_t chess_canvas_buf[200 * 200];
 
 // 16x16 1-bit Chess Piece Sprites (P, R, N, B, Q, K)
 static const uint16_t SPRITE_P[16] = {
@@ -44,20 +45,38 @@ static const uint16_t* get_piece_sprite(char p) {
     }
 }
 
-static void draw_piece_on_tft(int idx) {
+static inline void canvas_fill_rect(int x, int y, int w, int h, lv_color_t col) {
+    for (int py = y; py < y + h; py++) {
+        if (py < 0 || py >= 200) continue;
+        for (int px = x; px < x + w; px++) {
+            if (px < 0 || px >= 200) continue;
+            chess_canvas_buf[py * 200 + px] = col;
+        }
+    }
+}
+
+static inline void canvas_draw_rect(int x, int y, int w, int h, lv_color_t col) {
+    canvas_fill_rect(x, y, w, 1, col);
+    canvas_fill_rect(x, y + h - 1, w, 1, col);
+    canvas_fill_rect(x, y, 1, h, col);
+    canvas_fill_rect(x + w - 1, y, 1, h, col);
+}
+
+static void draw_square_on_canvas(int idx) {
     int r = idx / 8, c = idx % 8;
-    int x0 = 64 + c * 25;
-    int y0 = 36 + r * 25;
+    int x0 = c * 25;
+    int y0 = r * 25;
     bool dark_sq = ((r + c) % 2) == 1;
 
-    uint16_t sq_bg = dark_sq ? tft_fg() : tft_bg();
-    uint16_t sq_bd = tft_fg();
+    lv_color_t sq_bg = dark_sq ? bw_fg() : bw_bg();
+    lv_color_t sq_bd = bw_fg();
 
-    tft.fillRect(x0, y0, 25, 25, sq_bg);
-    tft.drawRect(x0, y0, 25, 25, sq_bd);
+    canvas_fill_rect(x0, y0, 25, 25, sq_bg);
+    canvas_draw_rect(x0, y0, 25, 25, sq_bd);
+
     if (idx == chess_sel) {
-        tft.drawRect(x0 + 1, y0 + 1, 23, 23, sq_bd);
-        tft.drawRect(x0 + 2, y0 + 2, 21, 21, dark_sq ? tft_bg() : tft_fg());
+        canvas_draw_rect(x0 + 1, y0 + 1, 23, 23, sq_bd);
+        canvas_draw_rect(x0 + 2, y0 + 2, 21, 21, dark_sq ? bw_bg() : bw_fg());
     }
 
     char p = chess_board[idx];
@@ -65,39 +84,47 @@ static void draw_piece_on_tft(int idx) {
     if (!spr) return;
 
     bool is_white_piece = isupper(p);
-    // White pieces = filled white with black outline; Black pieces = filled black with white outline
-    uint16_t fill_col = is_white_piece ? TFT_WHITE : TFT_BLACK;
-    uint16_t out_col  = is_white_piece ? TFT_BLACK : TFT_WHITE;
+    lv_color_t fill_col = is_white_piece ? lv_color_hex(0xFFFFFF) : lv_color_hex(0x000000);
+    lv_color_t out_col  = is_white_piece ? lv_color_hex(0x000000) : lv_color_hex(0xFFFFFF);
 
+    // 1px contrasting outline
     for (int py = 0; py < 16; py++) {
         uint16_t row_bits = spr[py];
         for (int px = 0; px < 16; px++) {
             if (row_bits & (0x8000 >> px)) {
-                // Draw 1px outline around solid pixel
                 for (int dy = -1; dy <= 1; dy++) {
                     for (int dx = -1; dx <= 1; dx++) {
                         int nx = px + dx, ny = py + dy;
                         bool neighbor_solid = (nx >= 0 && nx < 16 && ny >= 0 && ny < 16) && (spr[ny] & (0x8000 >> nx));
                         if (!neighbor_solid) {
-                            tft.drawPixel(x0 + 4 + nx, y0 + 4 + ny, out_col);
+                            int cx = x0 + 4 + nx, cy = y0 + 4 + ny;
+                            if (cx >= 0 && cx < 200 && cy >= 0 && cy < 200) {
+                                chess_canvas_buf[cy * 200 + cx] = out_col;
+                            }
                         }
                     }
                 }
             }
         }
     }
+
+    // Solid piece fill
     for (int py = 0; py < 16; py++) {
         uint16_t row_bits = spr[py];
         for (int px = 0; px < 16; px++) {
             if (row_bits & (0x8000 >> px)) {
-                tft.drawPixel(x0 + 4 + px, y0 + 4 + py, fill_col);
+                int cx = x0 + 4 + px, cy = y0 + 4 + py;
+                if (cx >= 0 && cx < 200 && cy >= 0 && cy < 200) {
+                    chess_canvas_buf[cy * 200 + cx] = fill_col;
+                }
             }
         }
     }
 }
 
 static void chess_redraw_all() {
-    for (int i = 0; i < 64; i++) draw_piece_on_tft(i);
+    for (int i = 0; i < 64; i++) draw_square_on_canvas(i);
+    if (chess_canvas) lv_obj_invalidate(chess_canvas);
 }
 
 static int piece_value(char p) {
@@ -165,12 +192,20 @@ static void chess_ai_move() {
         chess_board[best_to] = chess_board[best_from];
         if (chess_board[best_to] == 'p' && best_to / 8 == 7) chess_board[best_to] = 'q';
         chess_board[best_from] = '.';
-
     }
 }
 
-static void chess_cell_cb(lv_event_t* e) {
-    int idx = (int)(intptr_t)lv_event_get_user_data(e);
+static void chess_canvas_click_cb(lv_event_t*) {
+    lv_indev_t* indev = lv_indev_get_act();
+    if (!indev) return;
+    lv_point_t p;
+    lv_indev_get_point(indev, &p);
+
+    int c = (p.x - 64) / 25;
+    int r = (p.y - 36) / 25;
+    if (c < 0 || c >= 8 || r < 0 || r >= 8) return;
+    int idx = r * 8 + c;
+
     if (chess_sel == -1) {
         if (isupper(chess_board[idx])) {
             chess_sel = idx;
@@ -218,19 +253,12 @@ void start_chess() {
     lv_obj_set_style_text_font(chess_status, &lv_font_montserrat_12, 0);
     lv_obj_set_pos(chess_status, 8, 90);
 
-    // Transparent touch hitboxes over the 8x8 board
-    for (int i = 0; i < 64; i++) {
-        int r = i / 8, c = i % 8;
-        lv_obj_t* cell = lv_obj_create(scr);
-        lv_obj_remove_style_all(cell);
-        lv_obj_set_size(cell, 25, 25);
-        lv_obj_set_pos(cell, 64 + c * 25, 36 + r * 25);
-        lv_obj_add_flag(cell, LV_OBJ_FLAG_CLICKABLE);
-        lv_obj_add_event_cb(cell, chess_cell_cb, LV_EVENT_CLICKED, (void*)(intptr_t)i);
-        chess_cells[i] = cell;
-    }
+    chess_canvas = lv_canvas_create(scr);
+    lv_canvas_set_buffer(chess_canvas, chess_canvas_buf, 200, 200, LV_IMG_CF_TRUE_COLOR);
+    lv_obj_set_pos(chess_canvas, 64, 36);
+    lv_obj_add_flag(chess_canvas, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_event_cb(chess_canvas, chess_canvas_click_cb, LV_EVENT_CLICKED, NULL);
 
-    lv_scr_load(scr);
-    lv_timer_handler();
     chess_redraw_all();
+    lv_scr_load(scr);
 }
