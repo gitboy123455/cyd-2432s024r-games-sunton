@@ -5,7 +5,9 @@ static char chess_board[64];
 static int chess_sel = -1;
 static lv_obj_t* chess_canvas = nullptr;
 static lv_obj_t* chess_status = nullptr;
-static lv_color_t chess_canvas_buf[200 * 200];
+
+// LV_IMG_CF_INDEXED_2BIT buffer: 4-color palette (16 bytes) + 200x200 @ 2bpp (10,000 bytes)
+static uint8_t chess_canvas_buf[LV_CANVAS_BUF_SIZE_INDEXED_2BIT(200, 200)];
 
 // 16x16 1-bit Chess Piece Sprites (P, R, N, B, Q, K)
 static const uint16_t SPRITE_P[16] = {
@@ -45,21 +47,27 @@ static const uint16_t* get_piece_sprite(char p) {
     }
 }
 
-static inline void canvas_fill_rect(int x, int y, int w, int h, lv_color_t col) {
+// Palette index: 0 = Black, 1 = White
+static inline void canvas_set_px(int x, int y, uint8_t pal_idx) {
+    if (x < 0 || x >= 200 || y < 0 || y >= 200) return;
+    lv_color_t c;
+    c.full = pal_idx;
+    lv_canvas_set_px_color(chess_canvas, x, y, c);
+}
+
+static void canvas_fill_rect(int x, int y, int w, int h, uint8_t pal_idx) {
     for (int py = y; py < y + h; py++) {
-        if (py < 0 || py >= 200) continue;
         for (int px = x; px < x + w; px++) {
-            if (px < 0 || px >= 200) continue;
-            chess_canvas_buf[py * 200 + px] = col;
+            canvas_set_px(px, py, pal_idx);
         }
     }
 }
 
-static inline void canvas_draw_rect(int x, int y, int w, int h, lv_color_t col) {
-    canvas_fill_rect(x, y, w, 1, col);
-    canvas_fill_rect(x, y + h - 1, w, 1, col);
-    canvas_fill_rect(x, y, 1, h, col);
-    canvas_fill_rect(x + w - 1, y, 1, h, col);
+static void canvas_draw_rect(int x, int y, int w, int h, uint8_t pal_idx) {
+    canvas_fill_rect(x, y, w, 1, pal_idx);
+    canvas_fill_rect(x, y + h - 1, w, 1, pal_idx);
+    canvas_fill_rect(x, y, 1, h, pal_idx);
+    canvas_fill_rect(x + w - 1, y, 1, h, pal_idx);
 }
 
 static void draw_square_on_canvas(int idx) {
@@ -68,15 +76,15 @@ static void draw_square_on_canvas(int idx) {
     int y0 = r * 25;
     bool dark_sq = ((r + c) % 2) == 1;
 
-    lv_color_t sq_bg = dark_sq ? bw_fg() : bw_bg();
-    lv_color_t sq_bd = bw_fg();
+    uint8_t bg_idx = sys_state.light_mode ? (dark_sq ? 0 : 1) : (dark_sq ? 1 : 0);
+    uint8_t fg_idx = sys_state.light_mode ? 0 : 1;
 
-    canvas_fill_rect(x0, y0, 25, 25, sq_bg);
-    canvas_draw_rect(x0, y0, 25, 25, sq_bd);
+    canvas_fill_rect(x0, y0, 25, 25, bg_idx);
+    canvas_draw_rect(x0, y0, 25, 25, fg_idx);
 
     if (idx == chess_sel) {
-        canvas_draw_rect(x0 + 1, y0 + 1, 23, 23, sq_bd);
-        canvas_draw_rect(x0 + 2, y0 + 2, 21, 21, dark_sq ? bw_bg() : bw_fg());
+        canvas_draw_rect(x0 + 1, y0 + 1, 23, 23, fg_idx);
+        canvas_draw_rect(x0 + 2, y0 + 2, 21, 21, bg_idx == 0 ? 1 : 0);
     }
 
     char p = chess_board[idx];
@@ -84,8 +92,8 @@ static void draw_square_on_canvas(int idx) {
     if (!spr) return;
 
     bool is_white_piece = isupper(p);
-    lv_color_t fill_col = is_white_piece ? lv_color_hex(0xFFFFFF) : lv_color_hex(0x000000);
-    lv_color_t out_col  = is_white_piece ? lv_color_hex(0x000000) : lv_color_hex(0xFFFFFF);
+    uint8_t fill_idx = is_white_piece ? 1 : 0;
+    uint8_t out_idx  = is_white_piece ? 0 : 1;
 
     // 1px contrasting outline
     for (int py = 0; py < 16; py++) {
@@ -97,10 +105,7 @@ static void draw_square_on_canvas(int idx) {
                         int nx = px + dx, ny = py + dy;
                         bool neighbor_solid = (nx >= 0 && nx < 16 && ny >= 0 && ny < 16) && (spr[ny] & (0x8000 >> nx));
                         if (!neighbor_solid) {
-                            int cx = x0 + 4 + nx, cy = y0 + 4 + ny;
-                            if (cx >= 0 && cx < 200 && cy >= 0 && cy < 200) {
-                                chess_canvas_buf[cy * 200 + cx] = out_col;
-                            }
+                            canvas_set_px(x0 + 4 + nx, y0 + 4 + ny, out_idx);
                         }
                     }
                 }
@@ -113,10 +118,7 @@ static void draw_square_on_canvas(int idx) {
         uint16_t row_bits = spr[py];
         for (int px = 0; px < 16; px++) {
             if (row_bits & (0x8000 >> px)) {
-                int cx = x0 + 4 + px, cy = y0 + 4 + py;
-                if (cx >= 0 && cx < 200 && cy >= 0 && cy < 200) {
-                    chess_canvas_buf[cy * 200 + cx] = fill_col;
-                }
+                canvas_set_px(x0 + 4 + px, y0 + 4 + py, fill_idx);
             }
         }
     }
@@ -254,7 +256,9 @@ void start_chess() {
     lv_obj_set_pos(chess_status, 8, 90);
 
     chess_canvas = lv_canvas_create(scr);
-    lv_canvas_set_buffer(chess_canvas, chess_canvas_buf, 200, 200, LV_IMG_CF_TRUE_COLOR);
+    lv_canvas_set_buffer(chess_canvas, chess_canvas_buf, 200, 200, LV_IMG_CF_INDEXED_2BIT);
+    lv_canvas_set_palette(chess_canvas, 0, lv_color_hex(0x000000));
+    lv_canvas_set_palette(chess_canvas, 1, lv_color_hex(0xFFFFFF));
     lv_obj_set_pos(chess_canvas, 64, 36);
     lv_obj_add_flag(chess_canvas, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_add_event_cb(chess_canvas, chess_canvas_click_cb, LV_EVENT_CLICKED, NULL);
