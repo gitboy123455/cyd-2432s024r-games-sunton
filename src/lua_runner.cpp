@@ -40,7 +40,7 @@ static int l_tone(lua_State* L) {
 }
 
 static int l_touch(lua_State* L) {
-    lv_indev_t* indev = lv_indev_get_default();
+    lv_indev_t* indev = lv_indev_get_next(NULL);
     lv_point_t p = {0, 0};
     bool pressed = false;
     if (indev) {
@@ -52,6 +52,7 @@ static int l_touch(lua_State* L) {
     lua_pushinteger(L, p.y);
     return 3;
 }
+
 
 static int l_sleep(lua_State* L) {
     int ms = luaL_checkinteger(L, 1);
