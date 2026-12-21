@@ -164,7 +164,8 @@ static void chess_ai_move() {
         }
         chess_board[best_to] = chess_board[best_from];
         if (chess_board[best_to] == 'p' && best_to / 8 == 7) chess_board[best_to] = 'q';
-        chess_board[best_f] = '.';
+        chess_board[best_from] = '.';
+
     }
 }
 
