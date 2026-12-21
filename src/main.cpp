@@ -1,6 +1,7 @@
 #include "config.h"
 #include <SPI.h>
 #include <SD.h>
+#include <WiFi.h>
 #include <XPT2046_Touchscreen.h>
 #include <Preferences.h>
 
@@ -16,11 +17,10 @@ static lv_indev_drv_t indev_drv;
 static hw_timer_t* tick_timer = nullptr;
 static lv_timer_t* active_game_timer = nullptr;
 
-SystemState sys_state = { false, true, true, true };
+SystemState sys_state = { false, true, true, true, true };
 
 void hw_apply_backlight() {
     pinMode(TFT_BL_PIN, OUTPUT);
-    // Light Mode ALWAYS pushes full 3.3V HIGH; Dark Mode obeys user toggle
     if (sys_state.light_mode || sys_state.dark_bckl_on) {
         digitalWrite(TFT_BL_PIN, HIGH);
     } else {
@@ -46,9 +46,7 @@ void hw_stop_game_timer() {
     }
 }
 
-static void IRAM_ATTR on_lvgl_tick() {
-    lv_tick_inc(LV_TICK_PERIOD_MS);
-}
+static void IRAM_ATTR on_lvgl_tick() { lv_tick_inc(LV_TICK_PERIOD_MS); }
 
 static void disp_flush(lv_disp_drv_t* drv, const lv_area_t* area, lv_color_t* color_p) {
     uint32_t w = area->x2 - area->x1 + 1;
@@ -74,9 +72,7 @@ static void touch_read(lv_indev_drv_t*, lv_indev_data_t* data) {
 static void load_and_delete_old(lv_obj_t* new_scr) {
     lv_obj_t* old_scr = lv_scr_act();
     lv_scr_load(new_scr);
-    if (old_scr && old_scr != new_scr) {
-        lv_obj_del(old_scr);
-    }
+    if (old_scr && old_scr != new_scr) lv_obj_del(old_scr);
 }
 
 static lv_obj_t* make_bw_btn(lv_obj_t* parent, const char* txt, int x, int y, int w, int h) {
@@ -94,7 +90,7 @@ static lv_obj_t* make_bw_btn(lv_obj_t* parent, const char* txt, int x, int y, in
     lv_obj_t* lbl = lv_label_create(btn);
     lv_label_set_text(lbl, txt);
     lv_obj_set_style_text_color(lbl, bw_fg(), 0);
-    lv_obj_set_style_text_font(lbl, &lv_font_montserrat_14, 0);
+    lv_obj_set_style_text_font(lbl, &lv_font_montserrat_12, 0);
     lv_obj_center(lbl);
     return btn;
 }
@@ -118,7 +114,6 @@ lv_obj_t* ui_create_game_header(const char* title_txt) {
     lv_obj_set_style_text_color(title, bw_fg(), 0);
     lv_obj_set_style_text_font(title, &lv_font_montserrat_16, 0);
     lv_obj_align(title, LV_ALIGN_TOP_MID, 16, 7);
-
     return scr;
 }
 
@@ -138,10 +133,7 @@ static lv_obj_t* make_bw_screen(const char* title_text, bool show_back) {
 
     if (show_back) {
         lv_obj_t* back = make_bw_btn(hdr, "< BACK", 4, 3, 64, 24);
-        lv_obj_add_event_cb(back, [](lv_event_t*) {
-            hw_play_tone(500, 20);
-            ui_load_menu();
-        }, LV_EVENT_CLICKED, NULL);
+        lv_obj_add_event_cb(back, [](lv_event_t*) { hw_play_tone(500, 20); ui_load_menu(); }, LV_EVENT_CLICKED, NULL);
     }
 
     lv_obj_t* title = lv_label_create(hdr);
@@ -149,14 +141,12 @@ static lv_obj_t* make_bw_screen(const char* title_text, bool show_back) {
     lv_obj_set_style_text_color(title, bw_fg(), 0);
     lv_obj_set_style_text_font(title, &lv_font_montserrat_16, 0);
     lv_obj_align(title, show_back ? LV_ALIGN_RIGHT_MID : LV_ALIGN_CENTER, show_back ? -10 : 0, 0);
-
     return scr;
 }
 
 // ── MAIN MENU ──
 void ui_load_menu() {
     lv_obj_t* scr = make_bw_screen("CYD ARCADE // B&W EDITION", false);
-
     const char* menu_labels[6] = {
         "CHESS", "PONG",
         "TIC-TAC-TOE", "SNAKE",
@@ -164,9 +154,9 @@ void ui_load_menu() {
     };
 
     for (int i = 0; i < 6; i++) {
-        int col = i % 2;
-        int row = i / 2;
+        int col = i % 2, row = i / 2;
         lv_obj_t* btn = make_bw_btn(scr, menu_labels[i], 14 + col * 150, 44 + row * 62, 142, 52);
+        lv_obj_set_style_text_font(lv_obj_get_child(btn, 0), &lv_font_montserrat_14, 0);
         lv_obj_add_event_cb(btn, [](lv_event_t* e) {
             int id = (int)(intptr_t)lv_event_get_user_data(e);
             hw_play_tone(750, 25);
@@ -181,6 +171,74 @@ void ui_load_menu() {
     load_and_delete_old(scr);
 }
 
+// ── WIFI ON-SCREEN KEYBOARD SETUP ──
+static lv_obj_t* ta_ssid = nullptr;
+static lv_obj_t* ta_pass = nullptr;
+
+void ui_load_wifi_setup() {
+    lv_obj_t* scr = make_bw_screen("WIFI & OTA SETUP", true);
+
+    Preferences np;
+    np.begin("cyd_net", true);
+    String saved_ssid = np.getString("ssid", "");
+    String saved_pass = np.getString("pass", "");
+    np.end();
+
+    ta_ssid = lv_textarea_create(scr);
+    lv_obj_set_size(ta_ssid, 145, 32);
+    lv_obj_set_pos(ta_ssid, 8, 36);
+    lv_textarea_set_one_line(ta_ssid, true);
+    lv_textarea_set_placeholder_text(ta_ssid, "WiFi SSID");
+    lv_textarea_set_text(ta_ssid, saved_ssid.c_str());
+    lv_obj_set_style_bg_color(ta_ssid, bw_bg(), 0);
+    lv_obj_set_style_text_color(ta_ssid, bw_fg(), 0);
+    lv_obj_set_style_border_color(ta_ssid, bw_fg(), 0);
+    lv_obj_set_style_border_width(ta_ssid, 2, 0);
+
+    ta_pass = lv_textarea_create(scr);
+    lv_obj_set_size(ta_pass, 145, 32);
+    lv_obj_set_pos(ta_pass, 165, 36);
+    lv_textarea_set_one_line(ta_pass, true);
+    lv_textarea_set_placeholder_text(ta_pass, "Password");
+    lv_textarea_set_text(ta_pass, saved_pass.c_str());
+    lv_obj_set_style_bg_color(ta_pass, bw_bg(), 0);
+    lv_obj_set_style_text_color(ta_pass, bw_fg(), 0);
+    lv_obj_set_style_border_color(ta_pass, bw_fg(), 0);
+    lv_obj_set_style_border_width(ta_pass, 2, 0);
+
+    lv_obj_t* kb = lv_keyboard_create(scr);
+    lv_obj_set_size(kb, 320, 165);
+    lv_obj_align(kb, LV_ALIGN_BOTTOM_MID, 0, 0);
+    lv_keyboard_set_textarea(kb, ta_ssid);
+    lv_obj_set_style_bg_color(kb, bw_bg(), 0);
+    lv_obj_set_style_bg_color(kb, bw_bg(), LV_PART_ITEMS);
+    lv_obj_set_style_text_color(kb, bw_fg(), LV_PART_ITEMS);
+    lv_obj_set_style_border_color(kb, bw_fg(), LV_PART_ITEMS);
+    lv_obj_set_style_border_width(kb, 1, LV_PART_ITEMS);
+
+    lv_obj_add_event_cb(ta_ssid, [](lv_event_t* e) {
+        lv_keyboard_set_textarea((lv_obj_t*)lv_event_get_user_data(e), ta_ssid);
+    }, LV_EVENT_FOCUSED, kb);
+
+    lv_obj_add_event_cb(ta_pass, [](lv_event_t* e) {
+        lv_keyboard_set_textarea((lv_obj_t*)lv_event_get_user_data(e), ta_pass);
+    }, LV_EVENT_FOCUSED, kb);
+
+    lv_obj_add_event_cb(kb, [](lv_event_t*) {
+        Preferences np;
+        np.begin("cyd_net", false);
+        np.putString("ssid", lv_textarea_get_text(ta_ssid));
+        np.putString("pass", lv_textarea_get_text(ta_pass));
+        np.end();
+        sys_state.wifi_enabled = true;
+        prefs.putBool("wifi", true);
+        net_init();
+        hw_play_tone(850, 40);
+        ui_load_settings();
+    }, LV_EVENT_READY, NULL);
+
+    load_and_delete_old(scr);
+}
 // ── INTERACTIVE SETTINGS ──
 void ui_load_settings() {
     lv_obj_t* scr = make_bw_screen("SETTINGS", true);
@@ -188,7 +246,7 @@ void ui_load_settings() {
     lv_obj_t* btn_theme = make_bw_btn(
         scr,
         sys_state.light_mode ? "THEME: PURE WHITE (3.3V MAX)" : "THEME: PURE BLACK",
-        16, 44, 288, 38
+        12, 38, 296, 32
     );
     lv_obj_add_event_cb(btn_theme, [](lv_event_t*) {
         sys_state.light_mode = !sys_state.light_mode;
@@ -201,7 +259,7 @@ void ui_load_settings() {
     lv_obj_t* btn_snd = make_bw_btn(
         scr,
         sys_state.sound_enabled ? "SOUND: ON" : "SOUND: OFF",
-        16, 90, 140, 38
+        12, 76, 144, 32
     );
     lv_obj_add_event_cb(btn_snd, [](lv_event_t*) {
         sys_state.sound_enabled = !sys_state.sound_enabled;
@@ -213,7 +271,7 @@ void ui_load_settings() {
     lv_obj_t* btn_out = make_bw_btn(
         scr,
         sys_state.use_speaker ? "OUT: SPEAKER (26)" : "OUT: BUZZER (22)",
-        164, 90, 140, 38
+        164, 76, 144, 32
     );
     lv_obj_add_event_cb(btn_out, [](lv_event_t*) {
         sys_state.use_speaker = !sys_state.use_speaker;
@@ -222,17 +280,27 @@ void ui_load_settings() {
         ui_load_settings();
     }, LV_EVENT_CLICKED, NULL);
 
-    lv_obj_t* btn_test = make_bw_btn(scr, "TEST AUDIO TONE", 16, 136, 288, 38);
-    lv_obj_add_event_cb(btn_test, [](lv_event_t*) {
-        hw_play_tone(523, 80); delay(90);
-        hw_play_tone(659, 80); delay(90);
-        hw_play_tone(784, 120);
+    lv_obj_t* btn_wifi = make_bw_btn(
+        scr,
+        sys_state.wifi_enabled ? "WIFI: ON" : "WIFI: OFF",
+        12, 114, 110, 32
+    );
+    lv_obj_add_event_cb(btn_wifi, [](lv_event_t*) {
+        sys_state.wifi_enabled = !sys_state.wifi_enabled;
+        prefs.putBool("wifi", sys_state.wifi_enabled);
+        net_init();
+        ui_load_settings();
+    }, LV_EVENT_CLICKED, NULL);
+
+    lv_obj_t* btn_wcfg = make_bw_btn(scr, "WIFI / OTA SETUP >", 128, 114, 180, 32);
+    lv_obj_add_event_cb(btn_wcfg, [](lv_event_t*) {
+        ui_load_wifi_setup();
     }, LV_EVENT_CLICKED, NULL);
 
     lv_obj_t* btn_bckl = make_bw_btn(
         scr,
         sys_state.dark_bckl_on ? "DARK BCKL: ON (3.3V)" : "DARK BCKL: OFF (0V)",
-        16, 182, 288, 38
+        12, 152, 296, 32
     );
     lv_obj_add_event_cb(btn_bckl, [](lv_event_t*) {
         sys_state.dark_bckl_on = !sys_state.dark_bckl_on;
@@ -240,6 +308,13 @@ void ui_load_settings() {
         hw_apply_backlight();
         ui_load_settings();
     }, LV_EVENT_CLICKED, NULL);
+
+    // Live IP & OTA URL Status Bar
+    lv_obj_t* lbl_net = lv_label_create(scr);
+    lv_label_set_text(lbl_net, net_get_status().c_str());
+    lv_obj_set_style_text_color(lbl_net, bw_fg(), 0);
+    lv_obj_set_style_text_font(lbl_net, &lv_font_montserrat_12, 0);
+    lv_obj_align(lbl_net, LV_ALIGN_BOTTOM_MID, 0, -10);
 
     load_and_delete_old(scr);
 }
@@ -299,6 +374,7 @@ void setup() {
     sys_state.dark_bckl_on  = prefs.getBool("dbkl", true);
     sys_state.sound_enabled = prefs.getBool("snd", true);
     sys_state.use_speaker   = prefs.getBool("spk", true);
+    sys_state.wifi_enabled  = prefs.getBool("wifi", true);
 
     hw_apply_backlight();
 
@@ -330,10 +406,12 @@ void setup() {
     timerAlarmWrite(tick_timer, LV_TICK_PERIOD_MS * 1000, true);
     timerAlarmEnable(tick_timer);
 
+    net_init();
     ui_load_menu();
 }
 
 void loop() {
     lv_timer_handler();
+    net_loop();
     delay(5);
 }
