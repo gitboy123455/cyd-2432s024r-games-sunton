@@ -1,0 +1,38 @@
+name: Build CYD Arcade B&W Firmware
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main, master ]
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install PlatformIO
+        run: pip install -U platformio
+
+      - name: Compile firmware
+        run: pio run
+
+      - name: Collect all 4 flash binaries
+        run: |
+          mkdir -p release_bins
+          cp .pio/build/esp32-2432S024R/bootloader.bin release_bins/
+          cp .pio/build/esp32-2432S024R/partitions.bin release_bins/
+          cp .pio/build/esp32-2432S024R/firmware.bin release_bins/
+          cp ~/.platformio/packages/framework-arduinoespressif32/tools/partitions/boot_app0.bin release_bins/
+
+      - name: Upload firmware artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: cyd-arcade-bw-firmware
+          path: release_bins/*.bin
