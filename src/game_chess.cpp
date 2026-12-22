@@ -9,6 +9,8 @@ static bool chess_game_over = false;
 
 static lv_obj_t* chess_canvas = nullptr;
 static lv_obj_t* chess_status = nullptr;
+static lv_obj_t* chess_bar_fill = nullptr;
+static lv_obj_t* chess_bar_lbl = nullptr;
 static uint8_t chess_canvas_buf[LV_CANVAS_BUF_SIZE_INDEXED_2BIT(200, 200)];
 
 static const uint16_t SPRITE_P[16] = {
@@ -129,6 +131,25 @@ static int piece_value(char p) {
     }
 }
 
+// Material in tenths of a pawn, positive when White is ahead
+static int chess_material(const char b[64]) {
+    int score = 0;
+    for (int i = 0; i < 64; i++) {
+        if (isupper(b[i])) score += piece_value(b[i]);
+        else if (islower(b[i])) score -= piece_value(b[i]);
+    }
+    return score;
+}
+
+// Bar fills from the bottom with White's share
+static void chess_update_bar() {
+    int pawns = chess_material(chess_board) / 10;
+    int h = constrain(90 + pawns * 6, 4, 176);
+    lv_obj_set_size(chess_bar_fill, 14, h);
+    lv_obj_set_pos(chess_bar_fill, 285, 216 - h);
+    lv_label_set_text_fmt(chess_bar_lbl, "%+d", pawns);
+}
+
 static bool chess_pseudo_valid(const char b[64], int from, int to, bool white) {
     if (from == to) return false;
     char p = b[from], t = b[to];
@@ -205,6 +226,7 @@ static bool chess_has_any_legal_move(const char b[64], bool white) {
 }
 
 static void chess_update_turn_status() {
+    chess_update_bar();
     bool in_chk = chess_is_in_check(chess_board, chess_white_turn);
     bool has_mv = chess_has_any_legal_move(chess_board, chess_white_turn);
 
@@ -236,51 +258,56 @@ static void chess_update_turn_status() {
     }
 }
 
+static void chess_apply(char b[64], int from, int to) {
+    b[to] = b[from];
+    b[from] = '.';
+    if (b[to] == 'P' && to / 8 == 0) b[to] = 'Q';
+    if (b[to] == 'p' && to / 8 == 7) b[to] = 'q';
+}
+
+// 2-ply search: each Black move is scored by White's best reply
 static void chess_ai_move() {
-    int best_score = -99999, best_from = -1, best_to = -1;
-    bool currently_in_check = chess_is_in_check(chess_board, false);
+    int best_score = -1000000, best_from = -1, best_to = -1;
 
     for (int f = 0; f < 64; f++) {
         if (!islower(chess_board[f])) continue;
         for (int t = 0; t < 64; t++) {
-            if (chess_is_legal_move(chess_board, f, t, false)) {
-                int sc = piece_value(chess_board[t]) * 12 + random(0, 6);
-                if (t / 8 >= 3 && t / 8 <= 4) sc += 3;
+            if (!chess_is_legal_move(chess_board, f, t, false)) continue;
+            char sim[64];
+            memcpy(sim, chess_board, 64);
+            chess_apply(sim, f, t);
 
-                char sim[64];
-                memcpy(sim, chess_board, 64);
-                sim[t] = sim[f];
-                if (sim[t] == 'p' && t / 8 == 7) sim[t] = 'q';
-                sim[f] = '.';
+            int bonus = random(0, 3);
+            if (t / 8 >= 3 && t / 8 <= 4) bonus += 2;
 
-                if (chess_is_in_check(sim, true)) {
-                    sc += 18;
-                    if (!chess_has_any_legal_move(sim, true)) sc += 5000;
+            int worst = 1000000;
+            bool has_reply = false;
+            // Stop early once this move can no longer beat the best one
+            for (int wf = 0; wf < 64 && worst + bonus > best_score; wf++) {
+                if (!isupper(sim[wf])) continue;
+                for (int wt = 0; wt < 64 && worst + bonus > best_score; wt++) {
+                    if (!chess_is_legal_move(sim, wf, wt, true)) continue;
+                    has_reply = true;
+                    char reply[64];
+                    memcpy(reply, sim, 64);
+                    chess_apply(reply, wf, wt);
+                    int score = -chess_material(reply) * 10;
+                    // Does this reply checkmate Black?
+                    if (chess_is_in_check(reply, false) && !chess_has_any_legal_move(reply, false)) score = -100000;
+                    worst = min(worst, score);
                 }
-                if (currently_in_check) sc += 10;
+            }
+            if (!has_reply) worst = chess_is_in_check(sim, true) ? 100000 : 0;  // mate or stalemate
 
-                // Don't give pieces away: penalise squares White can capture on
-                for (int w = 0; w < 64; w++) {
-                    if (chess_is_legal_move(sim, w, t, true)) {
-                        sc -= piece_value(sim[t]) * 10;
-                        break;
-                    }
-                }
-
-                if (sc > best_score) {
-                    best_score = sc;
-                    best_from = f;
-                    best_to = t;
-                }
+            if (worst + bonus > best_score) {
+                best_score = worst + bonus;
+                best_from = f;
+                best_to = t;
             }
         }
     }
 
-    if (best_from != -1) {
-        chess_board[best_to] = chess_board[best_from];
-        if (chess_board[best_to] == 'p' && best_to / 8 == 7) chess_board[best_to] = 'q';
-        chess_board[best_from] = '.';
-    }
+    if (best_from != -1) chess_apply(chess_board, best_from, best_to);
     chess_white_turn = true;
     chess_update_turn_status();
 }
@@ -317,7 +344,7 @@ static void chess_canvas_click_cb(lv_event_t*) {
             chess_redraw_all();
 
             if (!chess_2p && !chess_white_turn && !chess_game_over) {
-                lv_timer_handler();
+                lv_refr_now(NULL);  // show your move before the CPU thinks
                 delay(120);
                 chess_ai_move();
                 chess_redraw_all();
@@ -360,6 +387,24 @@ static void launch_chess_mode(bool two_player) {
     lv_obj_set_pos(chess_canvas, 64, 36);
     lv_obj_add_flag(chess_canvas, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_add_event_cb(chess_canvas, chess_canvas_click_cb, LV_EVENT_CLICKED, NULL);
+
+    lv_obj_t* bar = lv_obj_create(scr);
+    lv_obj_remove_style_all(bar);
+    lv_obj_set_size(bar, 18, 180);
+    lv_obj_set_pos(bar, 283, 38);
+    lv_obj_set_style_border_color(bar, bw_fg(), 0);
+    lv_obj_set_style_border_width(bar, 1, 0);
+
+    chess_bar_fill = lv_obj_create(scr);
+    lv_obj_remove_style_all(chess_bar_fill);
+    lv_obj_set_style_bg_color(chess_bar_fill, bw_fg(), 0);
+    lv_obj_set_style_bg_opa(chess_bar_fill, LV_OPA_COVER, 0);
+
+    chess_bar_lbl = lv_label_create(scr);
+    lv_obj_set_style_text_color(chess_bar_lbl, bw_fg(), 0);
+    lv_obj_set_style_text_font(chess_bar_lbl, &lv_font_montserrat_12, 0);
+    lv_obj_set_pos(chess_bar_lbl, 283, 222);
+    chess_update_bar();
 
     chess_redraw_all();
     ui_load_screen(scr);
