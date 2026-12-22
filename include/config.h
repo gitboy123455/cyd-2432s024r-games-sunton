@@ -53,6 +53,7 @@ void hw_play_tone(uint16_t freq, uint16_t ms);
 void hw_register_game_timer(lv_timer_t* timer);
 void hw_stop_game_timer();
 lv_obj_t* ui_create_game_header(const char* title_txt);
+void ui_show_mode_select(const char* title_txt, void (*launch_fn)(bool two_player));
 
 void net_init();
 void net_loop();
