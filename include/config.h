@@ -48,6 +48,7 @@ inline lv_color_t bw_pr()  { return sys_state.light_mode ? lv_color_hex(0xCCCCCC
 inline uint16_t   tft_bg() { return sys_state.light_mode ? TFT_WHITE : TFT_BLACK; }
 inline uint16_t   tft_fg() { return sys_state.light_mode ? TFT_BLACK : TFT_WHITE; }
 
+void ui_load_screen(lv_obj_t* new_scr);
 void hw_apply_backlight();
 void hw_play_tone(uint16_t freq, uint16_t ms);
 void hw_register_game_timer(lv_timer_t* timer);
@@ -69,3 +70,4 @@ void start_pong();
 void start_tictactoe();
 void start_snake();
 void lua_run_script(const char* filepath);
+void lua_poll();
