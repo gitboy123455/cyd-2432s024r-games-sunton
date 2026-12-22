@@ -69,10 +69,10 @@ static void touch_read(lv_indev_drv_t*, lv_indev_data_t* data) {
     }
 }
 
-static void load_and_delete_old(lv_obj_t* new_scr) {
+void ui_load_screen(lv_obj_t* new_scr) {
     lv_obj_t* old_scr = lv_scr_act();
     lv_scr_load(new_scr);
-    if (old_scr && old_scr != new_scr) lv_obj_del(old_scr);
+    if (old_scr && old_scr != new_scr) lv_obj_del_async(old_scr);
 }
 
 static lv_obj_t* make_bw_btn(lv_obj_t* parent, const char* txt, int x, int y, int w, int h) {
@@ -137,7 +137,7 @@ void ui_show_mode_select(const char* title_txt, void (*launch_fn)(bool two_playe
         if (pending_game_launch) pending_game_launch(true);
     }, LV_EVENT_CLICKED, NULL);
 
-    load_and_delete_old(scr);
+    ui_load_screen(scr);
 }
 
 static lv_obj_t* make_bw_screen(const char* title_text, bool show_back) {
@@ -195,7 +195,7 @@ void ui_load_menu() {
             else ui_load_settings();
         }, LV_EVENT_CLICKED, (void*)(intptr_t)i);
     }
-    load_and_delete_old(scr);
+    ui_load_screen(scr);
 }
 
 // ── WIFI ON-SCREEN KEYBOARD SETUP ──
@@ -264,7 +264,7 @@ void ui_load_wifi_setup() {
         ui_load_settings();
     }, LV_EVENT_READY, NULL);
 
-    load_and_delete_old(scr);
+    ui_load_screen(scr);
 }
 // ── INTERACTIVE SETTINGS ──
 void ui_load_settings() {
@@ -328,7 +328,7 @@ void ui_load_settings() {
     lv_obj_set_style_text_font(lbl_net, &lv_font_montserrat_12, 0);
     lv_obj_align(lbl_net, LV_ALIGN_BOTTOM_MID, 0, -10);
 
-    load_and_delete_old(scr);
+    ui_load_screen(scr);
 }
 
 // ── SD CARD LUA BROWSER ──
@@ -345,7 +345,7 @@ void ui_load_sd_browser() {
         lv_label_set_text(err, "NO SD CARD DETECTED (CS 5)\nInsert FAT32 SD with /games/*.lua");
         lv_obj_set_style_text_color(err, bw_fg(), 0);
         lv_obj_center(err);
-        load_and_delete_old(scr);
+        ui_load_screen(scr);
         return;
     }
 
@@ -379,7 +379,7 @@ void ui_load_sd_browser() {
         lv_obj_set_style_text_color(empty, bw_fg(), 0);
         lv_obj_center(empty);
     }
-    load_and_delete_old(scr);
+    ui_load_screen(scr);
 }
 
 void setup() {
@@ -428,5 +428,6 @@ void setup() {
 void loop() {
     lv_timer_handler();
     net_loop();
+    lua_poll();
     delay(5);
 }
