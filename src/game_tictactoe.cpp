@@ -130,7 +130,7 @@ static void launch_ttt_mode(bool two_player) {
         lv_obj_center(l);
         ttt_btns[i] = b;
     }
-    lv_scr_load(scr);
+    ui_load_screen(scr);
 }
 
 void start_tictactoe() {
