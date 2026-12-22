@@ -1,6 +1,9 @@
 #include "config.h"
 #include <SD.h>
 #include <LittleFS.h>
+#include <WiFi.h>
+#include <HTTPClient.h>
+#include <time.h>
 
 extern "C" {
 #include <lua.h>
@@ -52,8 +55,9 @@ static int l_text(lua_State* L) {
     int x = luaL_checkinteger(L, 1);
     int y = luaL_checkinteger(L, 2);
     const char* s = luaL_checkstring(L, 3);
+    int font = luaL_optinteger(L, 4, 2);
     tft.setTextColor(tft_fg(), tft_bg());
-    tft.drawString(s, x, y, 2);
+    tft.drawString(s, x, y, font);
     return 0;
 }
 
@@ -76,7 +80,6 @@ static int l_touch(lua_State* L) {
     return 3;
 }
 
-
 static int l_sleep(lua_State* L) {
     int ms = luaL_checkinteger(L, 1);
     uint32_t start = millis();
@@ -90,8 +93,55 @@ static int l_sleep(lua_State* L) {
     return 0;
 }
 
-// Called from a button event: only remember the file. Running it here would
-// block LVGL, so touch and EXIT would never update.
+// wifi_ok() -> boolean
+static int l_wifi_ok(lua_State* L) {
+    lua_pushboolean(L, WiFi.status() == WL_CONNECTED);
+    return 1;
+}
+
+// ntp_time(gmt_offset_sec) -> "HH:MM:SS", "YYYY-MM-DD" or nil
+static int l_ntp_time(lua_State* L) {
+    long offset = luaL_optinteger(L, 1, 19800); // Default IST (+5:30 = 19800s)
+    static bool ntp_started = false;
+    if (!ntp_started && WiFi.status() == WL_CONNECTED) {
+        configTime(offset, 0, "pool.ntp.org", "time.nist.gov");
+        ntp_started = true;
+    }
+    struct tm t;
+    if (!getLocalTime(&t, 50)) {
+        lua_pushnil(L);
+        return 1;
+    }
+    char time_buf[16], date_buf[16];
+    snprintf(time_buf, sizeof(time_buf), "%02d:%02d:%02d", t.tm_hour, t.tm_min, t.tm_sec);
+    snprintf(date_buf, sizeof(date_buf), "%04d-%02d-%02d", t.tm_year + 1900, t.tm_mon + 1, t.tm_mday);
+    lua_pushstring(L, time_buf);
+    lua_pushstring(L, date_buf);
+    return 2;
+}
+
+// http_get(url) -> response_string or nil
+static int l_http_get(lua_State* L) {
+    const char* url = luaL_checkstring(L, 1);
+    if (WiFi.status() != WL_CONNECTED) {
+        lua_pushnil(L);
+        return 1;
+    }
+    HTTPClient http;
+    http.setTimeout(4000);
+    http.begin(url);
+    int code = http.GET();
+    if (code == 200) {
+        String payload = http.getString();
+        http.end();
+        lua_pushstring(L, payload.c_str());
+        return 1;
+    }
+    http.end();
+    lua_pushnil(L);
+    return 1;
+}
+
 void lua_run_script(const char* filepath) {
     pending_script = filepath;
 }
@@ -109,11 +159,11 @@ void lua_poll() {
         code = f.readString();
         f.close();
     }
-    if (!on_flash) sd_bus_end();   // give the bus back to touch
+    if (!on_flash) sd_bus_end();
     if (!opened) return;
 
     lua_abort_requested = false;
-    lv_obj_t* scr = ui_create_game_header("LUA GAME");
+    lv_obj_t* scr = ui_create_game_header("LUA APP");
     lv_obj_t* exit_btn = lv_obj_get_child(scr, 0);
     lv_obj_add_event_cb(exit_btn, [](lv_event_t*) { lua_abort_requested = true; }, LV_EVENT_PRESSED, NULL);
 
@@ -130,6 +180,9 @@ void lua_poll() {
     lua_register(L, "tone", l_tone);
     lua_register(L, "touch", l_touch);
     lua_register(L, "sleep", l_sleep);
+    lua_register(L, "wifi_ok", l_wifi_ok);
+    lua_register(L, "ntp_time", l_ntp_time);
+    lua_register(L, "http_get", l_http_get);
 
     if (luaL_dostring(L, code.c_str()) != 0) {
         const char* err = lua_tostring(L, -1);
