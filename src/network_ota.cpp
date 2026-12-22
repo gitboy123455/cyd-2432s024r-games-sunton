@@ -4,6 +4,7 @@
 #include <Update.h>
 #include <Preferences.h>
 #include <LittleFS.h>
+using fs::File;
 
 static WebServer server(80);
 static bool server_started = false;
@@ -24,7 +25,7 @@ static const char* OTA_HTML =
     "<button type='submit'>FLASH FIRMWARE.BIN</button></form>"
     "<p id='st'></p><a style='color:#fff' href='/games'>LUA GAMES</a></div></body></html>";
 
-static File game_file;
+static fs::File game_file;
 static String game_path;
 static bool game_ok = false;
 
@@ -41,8 +42,8 @@ static void send_games_page(const char* note) {
                   "<p>Free: " + String((LittleFS.totalBytes() - LittleFS.usedBytes()) / 1024) + " KB</p>"
                   "<form method='POST' action='/games' enctype='multipart/form-data'>"
                   "<input type='file' name='game' accept='.lua' required> <button>Upload</button></form>";
-    File dir = LittleFS.open("/games");
-    while (File f = dir.openNextFile()) {
+    fs::File dir = LittleFS.open("/games");
+    while (fs::File f = dir.openNextFile()) {
         String name = f.name();
         html += "<form method='POST' action='/delete'>" + name + " (" + String(f.size()) + " B) "
                 "<button name='f' value='" + name + "'>Delete</button></form>";
