@@ -3,6 +3,7 @@
 #include <WebServer.h>
 #include <Update.h>
 #include <Preferences.h>
+#include <LittleFS.h>
 
 static WebServer server(80);
 static bool server_started = false;
@@ -21,10 +22,64 @@ static const char* OTA_HTML =
     "<form method='POST' action='/update' enctype='multipart/form-data' onsubmit=\"document.getElementById('st').innerText='FLASHING... DO NOT UNPLUG';\">"
     "<input type='file' name='update' accept='.bin' required><br>"
     "<button type='submit'>FLASH FIRMWARE.BIN</button></form>"
-    "<p id='st'></p></div></body></html>";
+    "<p id='st'></p><a style='color:#fff' href='/games'>LUA GAMES</a></div></body></html>";
+
+static File game_file;
+static String game_path;
+static bool game_ok = false;
+
+static bool valid_game_name(const String& n) {
+    if (n.length() > 32 || !n.endsWith(".lua")) return false;
+    for (char c : n)
+        if (!isalnum(c) && c != '_' && c != '-' && c != '.') return false;
+    return true;
+}
+
+static void send_games_page(const char* note) {
+    String html = "<meta name='viewport' content='width=device-width'><body style='font-family:monospace'>"
+                  "<h2>LUA GAMES</h2><p>" + String(note) + "</p>"
+                  "<p>Free: " + String((LittleFS.totalBytes() - LittleFS.usedBytes()) / 1024) + " KB</p>"
+                  "<form method='POST' action='/games' enctype='multipart/form-data'>"
+                  "<input type='file' name='game' accept='.lua' required> <button>Upload</button></form>";
+    File dir = LittleFS.open("/games");
+    while (File f = dir.openNextFile()) {
+        String name = f.name();
+        html += "<form method='POST' action='/delete'>" + name + " (" + String(f.size()) + " B) "
+                "<button name='f' value='" + name + "'>Delete</button></form>";
+    }
+    server.send(200, "text/html", html);
+}
+
+static void game_upload() {
+    HTTPUpload& up = server.upload();
+    if (up.status == UPLOAD_FILE_START) {
+        game_ok = valid_game_name(up.filename);
+        game_path = "/games/" + up.filename;
+        if (game_ok) {
+            game_file = LittleFS.open(game_path, "w");
+            game_ok = game_file;
+        }
+    } else if (up.status == UPLOAD_FILE_WRITE) {
+        if (game_ok && game_file.write(up.buf, up.currentSize) != up.currentSize) {
+            game_ok = false;   // flash is full
+            game_file.close();
+            LittleFS.remove(game_path);
+        }
+    } else if (game_file) {
+        game_file.close();
+        if (up.status == UPLOAD_FILE_ABORTED) LittleFS.remove(game_path);
+    }
+}
 
 static void start_ota_server() {
     if (server_started) return;
+    static bool routes_added = false;
+    if (routes_added) {
+        server.begin();
+        server_started = true;
+        return;
+    }
+    routes_added = true;
 
     server.on("/", HTTP_GET, []() {
         server.sendHeader("Location", "/update");
@@ -59,6 +114,17 @@ static void start_ota_server() {
         } else if (upload.status == UPLOAD_FILE_ABORTED) {
             Update.abort();
         }
+    });
+
+    server.on("/games", HTTP_GET, []() { send_games_page(""); });
+    server.on("/games", HTTP_POST, []() {
+        send_games_page(game_ok ? "Uploaded." : "Failed: bad name or not enough space.");
+        game_ok = false;
+    }, game_upload);
+    server.on("/delete", HTTP_POST, []() {
+        String name = server.arg("f");
+        if (valid_game_name(name)) LittleFS.remove("/games/" + name);
+        send_games_page("Deleted.");
     });
 
     server.begin();
