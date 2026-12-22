@@ -1,124 +1,179 @@
 #include "config.h"
-#include <SD.h>
+#include <WiFi.h>
+#include <WebServer.h>
+#include <Update.h>
+#include <Preferences.h>
 #include <LittleFS.h>
 
-extern "C" {
-#include <lua.h>
-#include <lualib.h>
-#include <lauxlib.h>
+static WebServer server(80);
+static bool server_started = false;
+static bool wifi_configured = false;
+static uint32_t last_reconnect_ms = 0;
+
+static const char* OTA_HTML =
+    "<!DOCTYPE html><html><head><meta name='viewport' content='width=device-width,initial-scale=1'>"
+    "<title>CYD Arcade OTA</title><style>"
+    "body{font-family:monospace;background:#000;color:#fff;text-align:center;padding:30px}"
+    ".box{border:2px solid #fff;padding:20px;max-width:360px;margin:auto}"
+    "input,button{font-family:monospace;background:#000;color:#fff;border:2px solid #fff;padding:10px;margin:10px 0;width:90%}"
+    "button:hover{background:#fff;color:#000;cursor:pointer}"
+    "</style></head><body><div class='box'><h2>CYD ARCADE OTA</h2>"
+    "<p>Select compiled <b>firmware.bin</b></p>"
+    "<form method='POST' action='/update' enctype='multipart/form-data' onsubmit=\"document.getElementById('st').innerText='FLASHING... DO NOT UNPLUG';\">"
+    "<input type='file' name='update' accept='.bin' required><br>"
+    "<button type='submit'>FLASH FIRMWARE.BIN</button></form>"
+    "<p id='st'></p><a style='color:#fff' href='/games'>LUA GAMES</a></div></body></html>";
+
+static fs::File game_file;
+static String game_path;
+static bool game_ok = false;
+
+static bool valid_game_name(const String& n) {
+    if (n.length() > 32 || !n.endsWith(".lua")) return false;
+    for (char c : n)
+        if (!isalnum(c) && c != '_' && c != '-' && c != '.') return false;
+    return true;
 }
 
-static bool lua_abort_requested = false;
-static const char* pending_script = nullptr;
-
-static int l_clear(lua_State* L) {
-    tft.fillRect(0, 34, 320, 206, tft_bg());
-    return 0;
-}
-
-static int l_rect(lua_State* L) {
-    int x = luaL_checkinteger(L, 1);
-    int y = luaL_checkinteger(L, 2);
-    int w = luaL_checkinteger(L, 3);
-    int h = luaL_checkinteger(L, 4);
-    bool fill = lua_toboolean(L, 5);
-    if (fill) tft.fillRect(x, y, w, h, tft_fg());
-    else tft.drawRect(x, y, w, h, tft_fg());
-    return 0;
-}
-
-static int l_text(lua_State* L) {
-    int x = luaL_checkinteger(L, 1);
-    int y = luaL_checkinteger(L, 2);
-    const char* s = luaL_checkstring(L, 3);
-    tft.setTextColor(tft_fg(), tft_bg());
-    tft.drawString(s, x, y, 2);
-    return 0;
-}
-
-static int l_tone(lua_State* L) {
-    hw_play_tone(luaL_checkinteger(L, 1), luaL_checkinteger(L, 2));
-    return 0;
-}
-
-static int l_touch(lua_State* L) {
-    lv_indev_t* indev = lv_indev_get_next(NULL);
-    lv_point_t p = {0, 0};
-    bool pressed = false;
-    if (indev) {
-        lv_indev_get_point(indev, &p);
-        pressed = (indev->proc.state == LV_INDEV_STATE_PR);
+static void send_games_page(const char* note) {
+    String html = "<meta name='viewport' content='width=device-width'><body style='font-family:monospace'>"
+                  "<h2>LUA GAMES</h2><p>" + String(note) + "</p>"
+                  "<p>Free: " + String((LittleFS.totalBytes() - LittleFS.usedBytes()) / 1024) + " KB</p>"
+                  "<form method='POST' action='/games' enctype='multipart/form-data'>"
+                  "<input type='file' name='game' accept='.lua' required> <button>Upload</button></form>";
+    fs::File dir = LittleFS.open("/games");
+    while (fs::File f = dir.openNextFile()) {
+        String name = f.name();
+        html += "<form method='POST' action='/delete'>" + name + " (" + String(f.size()) + " B) "
+                "<button name='f' value='" + name + "'>Delete</button></form>";
     }
-    lua_pushboolean(L, pressed);
-    lua_pushinteger(L, p.x);
-    lua_pushinteger(L, p.y);
-    return 3;
+    server.send(200, "text/html", html);
 }
 
-
-static int l_sleep(lua_State* L) {
-    int ms = luaL_checkinteger(L, 1);
-    uint32_t start = millis();
-    while (millis() - start < (uint32_t)ms) {
-        lv_timer_handler();
-        if (digitalRead(BOOT_BTN_PIN) == LOW || lua_abort_requested) {
-            luaL_error(L, "EXIT");
+static void game_upload() {
+    HTTPUpload& up = server.upload();
+    if (up.status == UPLOAD_FILE_START) {
+        game_ok = valid_game_name(up.filename);
+        game_path = "/games/" + up.filename;
+        if (game_ok) {
+            game_file = LittleFS.open(game_path, "w");
+            game_ok = game_file;
         }
-        delay(2);
-    }
-    return 0;
-}
-
-// Called from a button event: only remember the file. Running it here would
-// block LVGL, so touch and EXIT would never update.
-void lua_run_script(const char* filepath) {
-    pending_script = filepath;
-}
-
-void lua_poll() {
-    if (!pending_script) return;
-    const char* filepath = pending_script;
-    pending_script = nullptr;
-    bool on_flash = filepath[0] == 'F';
-    if (!on_flash) sd_bus_begin();
-    File f = on_flash ? LittleFS.open(filepath + 1) : SD.open(filepath);
-    bool opened = f;
-    String code;
-    if (opened) {
-        code = f.readString();
-        f.close();
-    }
-    if (!on_flash) sd_bus_end();   // give the bus back to touch
-    if (!opened) return;
-
-    lua_abort_requested = false;
-    lv_obj_t* scr = ui_create_game_header("LUA GAME");
-    lv_obj_t* exit_btn = lv_obj_get_child(scr, 0);
-    lv_obj_add_event_cb(exit_btn, [](lv_event_t*) { lua_abort_requested = true; }, LV_EVENT_PRESSED, NULL);
-
-    ui_load_screen(scr);
-    lv_refr_now(NULL);
-    tft.fillRect(0, 34, 320, 206, tft_bg());
-
-    lua_State* L = luaL_newstate();
-    luaL_openlibs(L);
-    lua_register(L, "clear", l_clear);
-    lua_register(L, "rect", l_rect);
-    lua_register(L, "text", l_text);
-    lua_register(L, "tone", l_tone);
-    lua_register(L, "touch", l_touch);
-    lua_register(L, "sleep", l_sleep);
-
-    if (luaL_dostring(L, code.c_str()) != 0) {
-        const char* err = lua_tostring(L, -1);
-        if (err && strstr(err, "EXIT") == nullptr) {
-            tft.setTextColor(tft_fg(), tft_bg());
-            tft.drawString("LUA ERROR:", 10, 45, 2);
-            tft.drawString(err, 10, 70, 2);
-            delay(3000);
+    } else if (up.status == UPLOAD_FILE_WRITE) {
+        if (game_ok && game_file.write(up.buf, up.currentSize) != up.currentSize) {
+            game_ok = false;   // flash is full
+            game_file.close();
+            LittleFS.remove(game_path);
         }
+    } else if (game_file) {
+        game_file.close();
+        if (up.status == UPLOAD_FILE_ABORTED) LittleFS.remove(game_path);
+    }
+}
+
+static void start_ota_server() {
+    if (server_started) return;
+    static bool routes_added = false;
+    if (routes_added) {
+        server.begin();
+        server_started = true;
+        return;
+    }
+    routes_added = true;
+
+    server.on("/", HTTP_GET, []() {
+        server.sendHeader("Location", "/update");
+        server.send(302, "text/plain", "");
+    });
+
+    server.on("/update", HTTP_GET, []() {
+        server.send(200, "text/html", OTA_HTML);
+    });
+
+    server.on("/update", HTTP_POST, []() {
+        bool ok = !Update.hasError();
+        server.sendHeader("Connection", "close");
+        server.send(200, "text/plain", ok ? "OTA SUCCESS! REBOOTING..." : ("OTA FAILED: " + String(Update.errorString())));
+        delay(800);
+        if (ok) ESP.restart();
+    }, []() {
+        HTTPUpload& upload = server.upload();
+        if (upload.status == UPLOAD_FILE_START) {
+            hw_stop_game_timer();
+            if (!Update.begin(UPDATE_SIZE_UNKNOWN, U_FLASH)) {
+                Update.printError(Serial);
+            }
+        } else if (upload.status == UPLOAD_FILE_WRITE) {
+            if (Update.write(upload.buf, upload.currentSize) != upload.currentSize) {
+                Update.printError(Serial);
+            }
+        } else if (upload.status == UPLOAD_FILE_END) {
+            if (!Update.end(true)) {
+                Update.printError(Serial);
+            }
+        } else if (upload.status == UPLOAD_FILE_ABORTED) {
+            Update.abort();
+        }
+    });
+
+    server.on("/games", HTTP_GET, []() { send_games_page(""); });
+    server.on("/games", HTTP_POST, []() {
+        send_games_page(game_ok ? "Uploaded." : "Failed: bad name or not enough space.");
+        game_ok = false;
+    }, game_upload);
+    server.on("/delete", HTTP_POST, []() {
+        String name = server.arg("f");
+        if (valid_game_name(name)) LittleFS.remove("/games/" + name);
+        send_games_page("Deleted.");
+    });
+
+    server.begin();
+    server_started = true;
+}
+
+void net_init() {
+    Preferences net_prefs;
+    net_prefs.begin("cyd_net", true);
+    String ssid = net_prefs.getString("ssid", "");
+    String pass = net_prefs.getString("pass", "");
+    net_prefs.end();
+
+    if (!sys_state.wifi_enabled || ssid.length() == 0) {
+        wifi_configured = false;
+        if (server_started) {
+            server.stop();
+            server_started = false;
+        }
+        WiFi.disconnect(true);
+        WiFi.mode(WIFI_OFF);
+        return;
     }
 
-    lua_close(L);
-    ui_load_menu();
+    wifi_configured = true;
+    WiFi.mode(WIFI_STA);
+    WiFi.setSleep(false);
+    WiFi.setAutoReconnect(true);
+    WiFi.begin(ssid.c_str(), pass.c_str());
+    last_reconnect_ms = millis();
+}
+
+void net_loop() {
+    if (!sys_state.wifi_enabled || !wifi_configured) return;
+
+    if (WiFi.status() == WL_CONNECTED) {
+        if (!server_started) start_ota_server();
+        server.handleClient();
+    } else if (millis() - last_reconnect_ms > 10000) {
+        last_reconnect_ms = millis();
+        WiFi.reconnect();
+    }
+}
+
+String net_get_status() {
+    if (!sys_state.wifi_enabled) return "WIFI: OFF";
+    if (!wifi_configured) return "WIFI: NO SSID SET";
+    if (WiFi.status() == WL_CONNECTED) {
+        return "OTA: http://" + WiFi.localIP().toString() + "/update";
+    }
+    return "WIFI: CONNECTING...";
 }
