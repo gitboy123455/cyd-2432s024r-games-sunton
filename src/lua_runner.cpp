@@ -78,10 +78,16 @@ void lua_poll() {
     if (!pending_script) return;
     const char* filepath = pending_script;
     pending_script = nullptr;
+    sd_bus_begin();
     File f = SD.open(filepath);
-    if (!f) return;
-    String code = f.readString();
-    f.close();
+    bool opened = f;
+    String code;
+    if (opened) {
+        code = f.readString();
+        f.close();
+    }
+    sd_bus_end();   // touch has the bus again while the script runs
+    if (!opened) return;
 
     lua_abort_requested = false;
     lv_obj_t* scr = ui_create_game_header("LUA GAME");
