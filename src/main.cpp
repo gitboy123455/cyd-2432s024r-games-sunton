@@ -1,6 +1,7 @@
 #include "config.h"
 #include <SPI.h>
 #include <SD.h>
+#include <LittleFS.h>
 #include <WiFi.h>
 #include <XPT2046_Touchscreen.h>
 #include <Preferences.h>
@@ -190,7 +191,7 @@ void ui_load_menu() {
     const char* menu_labels[6] = {
         "CHESS", "PONG",
         "TIC-TAC-TOE", "SNAKE",
-        "SD LUA GAMES", "SETTINGS"
+        "LUA GAMES", "SETTINGS"
     };
 
     for (int i = 0; i < 6; i++) {
@@ -344,54 +345,53 @@ void ui_load_settings() {
     ui_load_screen(scr);
 }
 
-// ── SD CARD LUA BROWSER ──
-static char lua_paths[5][64];
+// ── LUA BROWSER (internal flash + SD) ──
+#define MAX_GAMES 16
+static char lua_paths[MAX_GAMES][64];   // flash entries start with 'F'
+
+static void add_games(fs::FS& fs, bool on_flash, lv_obj_t* list, int& count) {
+    File dir = fs.open("/games");
+    if (!dir) return;
+    while (dir.isDirectory() && count < MAX_GAMES) {
+        File entry = dir.openNextFile();
+        if (!entry) break;
+        String name = entry.name();
+        name = name.substring(name.lastIndexOf('/') + 1);
+        if (!entry.isDirectory() && name.endsWith(".lua")) {
+            snprintf(lua_paths[count], sizeof(lua_paths[count]), "%s/games/%s", on_flash ? "F" : "", name.c_str());
+            String label = String(on_flash ? "FLASH: " : "SD: ") + name;
+            lv_obj_t* b = make_bw_btn(list, label.c_str(), 8, count * 38, 288, 32);
+            lv_obj_add_event_cb(b, [](lv_event_t* e) {
+                lua_run_script(lua_paths[(int)(intptr_t)lv_event_get_user_data(e)]);
+            }, LV_EVENT_CLICKED, (void*)(intptr_t)count);
+            count++;
+        }
+        entry.close();
+    }
+    dir.close();
+}
 
 void ui_load_sd_browser() {
-    lv_obj_t* scr = make_bw_screen("SD LUA GAMES", true);
+    lv_obj_t* scr = make_bw_screen("LUA GAMES", true);
 
-    bool sd_ok = sd_bus_begin();
+    lv_obj_t* list = lv_obj_create(scr);
+    lv_obj_remove_style_all(list);
+    lv_obj_set_pos(list, 0, 38);
+    lv_obj_set_size(list, 320, 198);
+    lv_obj_set_scroll_dir(list, LV_DIR_VER);
+    lv_obj_set_style_width(list, 6, LV_PART_SCROLLBAR);
+    lv_obj_set_style_bg_color(list, bw_fg(), LV_PART_SCROLLBAR);
+    lv_obj_set_style_bg_opa(list, LV_OPA_COVER, LV_PART_SCROLLBAR);
 
-    if (!sd_ok) {
-        sd_bus_end();
-        lv_obj_t* err = lv_label_create(scr);
-        lv_label_set_text(err, "NO SD CARD DETECTED (CS 5)\nInsert FAT32 SD with /games/*.lua");
-        lv_obj_set_style_text_color(err, bw_fg(), 0);
-        lv_obj_center(err);
-        ui_load_screen(scr);
-        return;
-    }
-
-    File dir = SD.open("/games");
     int count = 0;
-    if (dir && dir.isDirectory()) {
-        while (count < 5) {
-            File entry = dir.openNextFile();
-            if (!entry) break;
-            String name = entry.name();
-            if (!entry.isDirectory() && name.endsWith(".lua")) {
-                if (name.startsWith("/")) {
-                    snprintf(lua_paths[count], sizeof(lua_paths[count]), "%s", name.c_str());
-                } else {
-                    snprintf(lua_paths[count], sizeof(lua_paths[count]), "/games/%s", name.c_str());
-                }
-                lv_obj_t* b = make_bw_btn(scr, name.c_str(), 16, 42 + count * 38, 288, 32);
-                lv_obj_add_event_cb(b, [](lv_event_t* e) {
-                    int idx = (int)(intptr_t)lv_event_get_user_data(e);
-                    lua_run_script(lua_paths[idx]);
-                }, LV_EVENT_CLICKED, (void*)(intptr_t)count);
-                count++;
-            }
-            entry.close();
-        }
-    }
-
-    if (dir) dir.close();
+    add_games(LittleFS, true, list, count);
+    if (sd_bus_begin()) add_games(SD, false, list, count);
     sd_bus_end();
 
     if (count == 0) {
-        lv_obj_t* empty = lv_label_create(scr);
-        lv_label_set_text(empty, "No .lua scripts found in /games/");
+        lv_obj_t* empty = lv_label_create(list);
+        String msg = "No games yet.\nUpload at http://<board IP>/games\nor put them in /games on the SD card.";
+        lv_label_set_text(empty, msg.c_str());
         lv_obj_set_style_text_color(empty, bw_fg(), 0);
         lv_obj_center(empty);
     }
@@ -436,6 +436,9 @@ void setup() {
     timerAttachInterrupt(tick_timer, &on_lvgl_tick, true);
     timerAlarmWrite(tick_timer, LV_TICK_PERIOD_MS * 1000, true);
     timerAlarmEnable(tick_timer);
+
+    LittleFS.begin(true);   // formats the partition on first boot
+    LittleFS.mkdir("/games");
 
     net_init();
     ui_load_menu();
