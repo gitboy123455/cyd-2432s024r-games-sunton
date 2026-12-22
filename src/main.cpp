@@ -117,6 +117,29 @@ lv_obj_t* ui_create_game_header(const char* title_txt) {
     return scr;
 }
 
+static void (*pending_game_launch)(bool two_player) = nullptr;
+
+void ui_show_mode_select(const char* title_txt, void (*launch_fn)(bool two_player)) {
+    pending_game_launch = launch_fn;
+    lv_obj_t* scr = ui_create_game_header(title_txt);
+
+    lv_obj_t* btn_1p = make_bw_btn(scr, "1 PLAYER (VS CPU)", 40, 65, 240, 56);
+    lv_obj_set_style_text_font(lv_obj_get_child(btn_1p, 0), &lv_font_montserrat_14, 0);
+    lv_obj_add_event_cb(btn_1p, [](lv_event_t*) {
+        hw_play_tone(800, 25);
+        if (pending_game_launch) pending_game_launch(false);
+    }, LV_EVENT_CLICKED, NULL);
+
+    lv_obj_t* btn_2p = make_bw_btn(scr, "2 PLAYERS (LOCAL)", 40, 140, 240, 56);
+    lv_obj_set_style_text_font(lv_obj_get_child(btn_2p, 0), &lv_font_montserrat_14, 0);
+    lv_obj_add_event_cb(btn_2p, [](lv_event_t*) {
+        hw_play_tone(800, 25);
+        if (pending_game_launch) pending_game_launch(true);
+    }, LV_EVENT_CLICKED, NULL);
+
+    load_and_delete_old(scr);
+}
+
 static lv_obj_t* make_bw_screen(const char* title_text, bool show_back) {
     hw_stop_game_timer();
     lv_obj_t* scr = lv_obj_create(NULL);
@@ -130,10 +153,14 @@ static lv_obj_t* make_bw_screen(const char* title_text, bool show_back) {
     lv_obj_set_style_border_color(hdr, bw_fg(), 0);
     lv_obj_set_style_border_width(hdr, 2, 0);
     lv_obj_set_style_border_side(hdr, LV_BORDER_SIDE_BOTTOM, 0);
+    lv_obj_clear_flag(hdr, LV_OBJ_FLAG_SCROLLABLE);
 
     if (show_back) {
         lv_obj_t* back = make_bw_btn(hdr, "< BACK", 4, 3, 64, 24);
-        lv_obj_add_event_cb(back, [](lv_event_t*) { hw_play_tone(500, 20); ui_load_menu(); }, LV_EVENT_CLICKED, NULL);
+        lv_obj_add_event_cb(back, [](lv_event_t*) {
+            hw_play_tone(500, 20);
+            ui_load_menu();
+        }, LV_EVENT_CLICKED, NULL);
     }
 
     lv_obj_t* title = lv_label_create(hdr);
@@ -256,11 +283,7 @@ void ui_load_settings() {
         ui_load_settings();
     }, LV_EVENT_CLICKED, NULL);
 
-    lv_obj_t* btn_snd = make_bw_btn(
-        scr,
-        sys_state.sound_enabled ? "SOUND: ON" : "SOUND: OFF",
-        12, 76, 144, 32
-    );
+    lv_obj_t* btn_snd = make_bw_btn(scr, sys_state.sound_enabled ? "SOUND: ON" : "SOUND: OFF", 12, 76, 144, 32);
     lv_obj_add_event_cb(btn_snd, [](lv_event_t*) {
         sys_state.sound_enabled = !sys_state.sound_enabled;
         prefs.putBool("snd", sys_state.sound_enabled);
@@ -268,11 +291,7 @@ void ui_load_settings() {
         ui_load_settings();
     }, LV_EVENT_CLICKED, NULL);
 
-    lv_obj_t* btn_out = make_bw_btn(
-        scr,
-        sys_state.use_speaker ? "OUT: SPEAKER (26)" : "OUT: BUZZER (22)",
-        164, 76, 144, 32
-    );
+    lv_obj_t* btn_out = make_bw_btn(scr, sys_state.use_speaker ? "OUT: SPEAKER (26)" : "OUT: BUZZER (22)", 164, 76, 144, 32);
     lv_obj_add_event_cb(btn_out, [](lv_event_t*) {
         sys_state.use_speaker = !sys_state.use_speaker;
         prefs.putBool("spk", sys_state.use_speaker);
@@ -280,11 +299,7 @@ void ui_load_settings() {
         ui_load_settings();
     }, LV_EVENT_CLICKED, NULL);
 
-    lv_obj_t* btn_wifi = make_bw_btn(
-        scr,
-        sys_state.wifi_enabled ? "WIFI: ON" : "WIFI: OFF",
-        12, 114, 110, 32
-    );
+    lv_obj_t* btn_wifi = make_bw_btn(scr, sys_state.wifi_enabled ? "WIFI: ON" : "WIFI: OFF", 12, 114, 110, 32);
     lv_obj_add_event_cb(btn_wifi, [](lv_event_t*) {
         sys_state.wifi_enabled = !sys_state.wifi_enabled;
         prefs.putBool("wifi", sys_state.wifi_enabled);
@@ -293,9 +308,7 @@ void ui_load_settings() {
     }, LV_EVENT_CLICKED, NULL);
 
     lv_obj_t* btn_wcfg = make_bw_btn(scr, "WIFI / OTA SETUP >", 128, 114, 180, 32);
-    lv_obj_add_event_cb(btn_wcfg, [](lv_event_t*) {
-        ui_load_wifi_setup();
-    }, LV_EVENT_CLICKED, NULL);
+    lv_obj_add_event_cb(btn_wcfg, [](lv_event_t*) { ui_load_wifi_setup(); }, LV_EVENT_CLICKED, NULL);
 
     lv_obj_t* btn_bckl = make_bw_btn(
         scr,
@@ -309,7 +322,6 @@ void ui_load_settings() {
         ui_load_settings();
     }, LV_EVENT_CLICKED, NULL);
 
-    // Live IP & OTA URL Status Bar
     lv_obj_t* lbl_net = lv_label_create(scr);
     lv_label_set_text(lbl_net, net_get_status().c_str());
     lv_obj_set_style_text_color(lbl_net, bw_fg(), 0);
@@ -323,9 +335,12 @@ void ui_load_settings() {
 static char lua_paths[5][64];
 
 void ui_load_sd_browser() {
-    lv_obj_t* scr = make_bw_screen("SD CARD (/games/*.lua)", true);
+    lv_obj_t* scr = make_bw_screen("SD LUA GAMES", true);
 
-    if (!SD.begin(SD_CS_PIN)) {
+    bool sd_ok = SD.begin(SD_CS_PIN);
+    touch_spi.begin(XPT2046_CLK, XPT2046_MISO, XPT2046_MOSI, XPT2046_CS);
+
+    if (!sd_ok) {
         lv_obj_t* err = lv_label_create(scr);
         lv_label_set_text(err, "NO SD CARD DETECTED (CS 5)\nInsert FAT32 SD with /games/*.lua");
         lv_obj_set_style_text_color(err, bw_fg(), 0);
