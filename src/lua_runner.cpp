@@ -1,5 +1,6 @@
 #include "config.h"
 #include <SD.h>
+#include <LittleFS.h>
 
 extern "C" {
 #include <lua.h>
@@ -78,15 +79,16 @@ void lua_poll() {
     if (!pending_script) return;
     const char* filepath = pending_script;
     pending_script = nullptr;
-    sd_bus_begin();
-    File f = SD.open(filepath);
+    bool on_flash = filepath[0] == 'F';
+    if (!on_flash) sd_bus_begin();
+    File f = on_flash ? LittleFS.open(filepath + 1) : SD.open(filepath);
     bool opened = f;
     String code;
     if (opened) {
         code = f.readString();
         f.close();
     }
-    sd_bus_end();   // touch has the bus again while the script runs
+    if (!on_flash) sd_bus_end();   // give the bus back to touch
     if (!opened) return;
 
     lua_abort_requested = false;
