@@ -259,6 +259,14 @@ static void chess_ai_move() {
                 }
                 if (currently_in_check) sc += 10;
 
+                // Don't give pieces away: penalise squares White can capture on
+                for (int w = 0; w < 64; w++) {
+                    if (chess_is_legal_move(sim, w, t, true)) {
+                        sc -= piece_value(sim[t]) * 10;
+                        break;
+                    }
+                }
+
                 if (sc > best_score) {
                     best_score = sc;
                     best_from = f;
@@ -354,7 +362,7 @@ static void launch_chess_mode(bool two_player) {
     lv_obj_add_event_cb(chess_canvas, chess_canvas_click_cb, LV_EVENT_CLICKED, NULL);
 
     chess_redraw_all();
-    lv_scr_load(scr);
+    ui_load_screen(scr);
 }
 
 void start_chess() {
