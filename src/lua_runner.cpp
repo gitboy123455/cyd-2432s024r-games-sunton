@@ -8,6 +8,7 @@ extern "C" {
 }
 
 static bool lua_abort_requested = false;
+static const char* pending_script = nullptr;
 
 static int l_clear(lua_State* L) {
     tft.fillRect(0, 34, 320, 206, tft_bg());
@@ -67,7 +68,16 @@ static int l_sleep(lua_State* L) {
     return 0;
 }
 
+// Called from a button event: only remember the file. Running it here would
+// block LVGL, so touch and EXIT would never update.
 void lua_run_script(const char* filepath) {
+    pending_script = filepath;
+}
+
+void lua_poll() {
+    if (!pending_script) return;
+    const char* filepath = pending_script;
+    pending_script = nullptr;
     File f = SD.open(filepath);
     if (!f) return;
     String code = f.readString();
@@ -78,8 +88,8 @@ void lua_run_script(const char* filepath) {
     lv_obj_t* exit_btn = lv_obj_get_child(scr, 0);
     lv_obj_add_event_cb(exit_btn, [](lv_event_t*) { lua_abort_requested = true; }, LV_EVENT_PRESSED, NULL);
 
-    lv_scr_load(scr);
-    lv_timer_handler();
+    ui_load_screen(scr);
+    lv_refr_now(NULL);
     tft.fillRect(0, 34, 320, 206, tft_bg());
 
     lua_State* L = luaL_newstate();
@@ -91,7 +101,7 @@ void lua_run_script(const char* filepath) {
     lua_register(L, "touch", l_touch);
     lua_register(L, "sleep", l_sleep);
 
-    if (luaL_dostring(L, code.c_str()) != LUA_OK) {
+    if (luaL_dostring(L, code.c_str()) != 0) {
         const char* err = lua_tostring(L, -1);
         if (err && strstr(err, "EXIT") == nullptr) {
             tft.setTextColor(tft_fg(), tft_bg());
