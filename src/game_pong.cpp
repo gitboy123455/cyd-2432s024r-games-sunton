@@ -20,12 +20,10 @@ static void pong_tick(lv_timer_t*) {
         hw_play_tone(420, 15);
     }
 
-    // CPU Paddle Tracking
     if (pad_cpu + 22 < ball_y) pad_cpu += 3;
     else if (pad_cpu + 22 > ball_y) pad_cpu -= 3;
     pad_cpu = constrain(pad_cpu, 36, 190);
 
-    // Paddle Collisions
     if (ball_x <= 22 && ball_y >= pad_p1 - 4 && ball_y <= pad_p1 + 46) {
         ball_vx = fabs(ball_vx) * 1.04f;
         hw_play_tone(720, 20);
@@ -35,7 +33,6 @@ static void pong_tick(lv_timer_t*) {
         hw_play_tone(560, 20);
     }
 
-    // Point Scored
     if (ball_x < 5 || ball_x > 315) {
         bool cpu_scored = (ball_x < 5);
         if (cpu_scored) score_cpu++; else score_p1++;
@@ -57,8 +54,8 @@ static void pong_tick(lv_timer_t*) {
 
 void start_pong() {
     lv_obj_t* scr = ui_create_game_header("PONG");
-    score_p1 = 0;
-    score_cpu = 0;
+    score_p1 = 0; score_cpu = 0;
+    pad_p1 = 110; pad_cpu = 110;
     ball_x = 160; ball_y = 135;
     ball_vx = 4.0f; ball_vy = 2.5f;
 
@@ -73,6 +70,7 @@ void start_pong() {
     lv_obj_set_pos(arena, 4, 34);
     lv_obj_set_style_border_color(arena, bw_fg(), 0);
     lv_obj_set_style_border_width(arena, 2, 0);
+    lv_obj_add_flag(arena, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_add_event_cb(arena, pong_touch_cb, LV_EVENT_PRESSING, NULL);
 
     pong_p1 = lv_obj_create(scr);
