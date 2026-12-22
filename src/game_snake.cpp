@@ -1,4 +1,5 @@
 #include "config.h"
+#include <Preferences.h>
 
 #define MAX_SNAKE_LEN 80
 
@@ -8,14 +9,22 @@ static int snake_len = 4;
 static int snake_dir = 0; // 0=Right, 1=Down, 2=Left, 3=Up
 static int food_x = 10;
 static int food_y = 10;
+static int moved_dir = 0;   // direction of the last step
+static int snake_best = 0;
 
 static lv_obj_t* snake_segs[MAX_SNAKE_LEN];
 static lv_obj_t* snake_food_obj = nullptr;
 static lv_obj_t* snake_score_lbl = nullptr;
 
 static void snake_spawn_food() {
-    food_x = random(1, 29);
-    food_y = random(1, 18);
+    bool on_snake;
+    do {
+        food_x = random(1, 29);
+        food_y = random(1, 18);
+        on_snake = false;
+        for (int i = 0; i < snake_len; i++)
+            if (snake_x[i] == food_x && snake_y[i] == food_y) on_snake = true;
+    } while (on_snake);
     if (snake_food_obj) {
         lv_obj_set_pos(snake_food_obj, 10 + food_x * 10, 40 + food_y * 10);
     }
@@ -32,8 +41,8 @@ static void snake_sync_visuals() {
         }
     }
     if (snake_score_lbl) {
-        char buf[16];
-        snprintf(buf, sizeof(buf), "LEN: %d", snake_len);
+        char buf[24];
+        snprintf(buf, sizeof(buf), "%d  BEST %d", snake_len, snake_best);
         lv_label_set_text(snake_score_lbl, buf);
     }
 }
@@ -41,6 +50,7 @@ static void snake_sync_visuals() {
 static void snake_reset() {
     snake_len = 4;
     snake_dir = 0;
+    moved_dir = 0;
     for (int i = 0; i < 4; i++) {
         snake_x[i] = 15 - i;
         snake_y[i] = 9;
@@ -59,16 +69,17 @@ static void snake_touch_cb(lv_event_t*) {
     int dx = p.x - 160;
     int dy = p.y - 135;
     if (abs(dx) > abs(dy)) {
-        if (dx < 0 && snake_dir != 0) snake_dir = 2;      // Left
-        else if (dx > 0 && snake_dir != 2) snake_dir = 0; // Right
+        if (dx < 0 && moved_dir != 0) snake_dir = 2;      // Left
+        else if (dx > 0 && moved_dir != 2) snake_dir = 0; // Right
     } else {
-        if (dy < 0 && snake_dir != 1) snake_dir = 3;      // Up
-        else if (dy > 0 && snake_dir != 3) snake_dir = 1; // Down
+        if (dy < 0 && moved_dir != 1) snake_dir = 3;      // Up
+        else if (dy > 0 && moved_dir != 3) snake_dir = 1; // Down
     }
 }
 
 static void snake_tick(lv_timer_t*) {
-    for (int i = snake_len - 1; i > 0; i--) {
+    moved_dir = snake_dir;
+    for (int i = snake_len; i > 0; i--) {
         snake_x[i] = snake_x[i - 1];
         snake_y[i] = snake_y[i - 1];
     }
@@ -94,6 +105,13 @@ static void snake_tick(lv_timer_t*) {
 
     if (snake_x[0] == food_x && snake_y[0] == food_y) {
         if (snake_len < MAX_SNAKE_LEN - 1) snake_len++;
+        if (snake_len > snake_best) {
+            snake_best = snake_len;
+            Preferences hs;
+            hs.begin("cyd_hs", false);
+            hs.putInt("snake", snake_best);
+            hs.end();
+        }
         hw_play_tone(850, 30);
         snake_spawn_food();
     }
@@ -103,6 +121,11 @@ static void snake_tick(lv_timer_t*) {
 
 void start_snake() {
     lv_obj_t* scr = ui_create_game_header("SNAKE");
+
+    Preferences hs;
+    hs.begin("cyd_hs", false);
+    snake_best = hs.getInt("snake", 0);
+    hs.end();
 
     snake_score_lbl = lv_label_create(scr);
     lv_label_set_text(snake_score_lbl, "LEN: 4");
@@ -140,6 +163,6 @@ void start_snake() {
     }
 
     snake_reset();
-    lv_scr_load(scr);
+    ui_load_screen(scr);
     hw_register_game_timer(lv_timer_create(snake_tick, 140, NULL));
 }
