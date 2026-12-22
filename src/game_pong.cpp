@@ -15,7 +15,7 @@ static void pong_touch_cb(lv_event_t*) {
 static void pong_tick(lv_timer_t*) {
     ball_x += ball_vx;
     ball_y += ball_vy;
-    if (ball_y <= 36 || ball_y >= 228) {
+    if ((ball_y <= 36 && ball_vy < 0) || (ball_y >= 228 && ball_vy > 0)) {
         ball_vy = -ball_vy;
         hw_play_tone(420, 15);
     }
@@ -24,12 +24,14 @@ static void pong_tick(lv_timer_t*) {
     else if (pad_cpu + 22 > ball_y) pad_cpu -= 3;
     pad_cpu = constrain(pad_cpu, 36, 190);
 
-    if (ball_x <= 22 && ball_y >= pad_p1 - 4 && ball_y <= pad_p1 + 46) {
-        ball_vx = fabs(ball_vx) * 1.04f;
+    if (ball_vx < 0 && ball_x <= 22 && ball_y >= pad_p1 - 4 && ball_y <= pad_p1 + 46) {
+        ball_vx = min(fabsf(ball_vx) * 1.06f, 9.0f);
+        ball_vy = (ball_y + 4 - (pad_p1 + 22)) * 0.18f;  // edge hits angle the ball
         hw_play_tone(720, 20);
     }
-    if (ball_x >= 290 && ball_y >= pad_cpu - 4 && ball_y <= pad_cpu + 46) {
-        ball_vx = -fabs(ball_vx) * 1.04f;
+    if (ball_vx > 0 && ball_x >= 290 && ball_y >= pad_cpu - 4 && ball_y <= pad_cpu + 46) {
+        ball_vx = -min(fabsf(ball_vx) * 1.06f, 9.0f);
+        ball_vy = (ball_y + 4 - (pad_cpu + 22)) * 0.18f;  // edge hits angle the ball
         hw_play_tone(560, 20);
     }
 
@@ -45,6 +47,12 @@ static void pong_tick(lv_timer_t*) {
         char buf[24];
         snprintf(buf, sizeof(buf), "%d : %d", score_p1, score_cpu);
         lv_label_set_text(pong_score, buf);
+
+        if (score_p1 >= 7 || score_cpu >= 7) {
+            lv_label_set_text(pong_score, score_p1 >= 7 ? "YOU WIN!" : "CPU WINS!");
+            hw_stop_game_timer();
+            return;
+        }
     }
 
     lv_obj_set_pos(pong_ball, (int)ball_x, (int)ball_y);
@@ -91,6 +99,6 @@ void start_pong() {
     lv_obj_set_style_bg_color(pong_ball, bw_fg(), 0);
     lv_obj_set_style_bg_opa(pong_ball, LV_OPA_COVER, 0);
 
-    lv_scr_load(scr);
+    ui_load_screen(scr);
     hw_register_game_timer(lv_timer_create(pong_tick, 20, NULL));
 }
