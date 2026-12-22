@@ -19,6 +19,19 @@ static lv_timer_t* active_game_timer = nullptr;
 
 SystemState sys_state = { false, true, true, true, true };
 
+// SD and touch share the VSPI peripheral on different pins, so only one owns it
+bool sd_bus_begin() {
+    touch_spi.end();
+    SPI.begin(SD_CLK_PIN, SD_MISO_PIN, SD_MOSI_PIN, SD_CS_PIN);
+    return SD.begin(SD_CS_PIN);
+}
+
+void sd_bus_end() {
+    SD.end();
+    SPI.end();
+    touch_spi.begin(XPT2046_CLK, XPT2046_MISO, XPT2046_MOSI, XPT2046_CS);
+}
+
 void hw_apply_backlight() {
     pinMode(TFT_BL_PIN, OUTPUT);
     if (sys_state.light_mode || sys_state.dark_bckl_on) {
@@ -337,10 +350,10 @@ static char lua_paths[5][64];
 void ui_load_sd_browser() {
     lv_obj_t* scr = make_bw_screen("SD LUA GAMES", true);
 
-    bool sd_ok = SD.begin(SD_CS_PIN);
-    touch_spi.begin(XPT2046_CLK, XPT2046_MISO, XPT2046_MOSI, XPT2046_CS);
+    bool sd_ok = sd_bus_begin();
 
     if (!sd_ok) {
+        sd_bus_end();
         lv_obj_t* err = lv_label_create(scr);
         lv_label_set_text(err, "NO SD CARD DETECTED (CS 5)\nInsert FAT32 SD with /games/*.lua");
         lv_obj_set_style_text_color(err, bw_fg(), 0);
@@ -372,6 +385,9 @@ void ui_load_sd_browser() {
             entry.close();
         }
     }
+
+    if (dir) dir.close();
+    sd_bus_end();
 
     if (count == 0) {
         lv_obj_t* empty = lv_label_create(scr);
