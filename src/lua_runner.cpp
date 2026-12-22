@@ -16,14 +16,35 @@ static int l_clear(lua_State* L) {
     return 0;
 }
 
+// Optional colour name: "red", "blue", "bg"; anything else is the foreground
+static uint16_t lua_color(lua_State* L, int idx) {
+    const char* n = luaL_optstring(L, idx, "");
+    if (!strcmp(n, "red")) return TFT_RED;
+    if (!strcmp(n, "blue")) return TFT_BLUE;
+    if (!strcmp(n, "bg")) return tft_bg();
+    return tft_fg();
+}
+
+static int l_circle(lua_State* L) {
+    int x = luaL_checkinteger(L, 1);
+    int y = luaL_checkinteger(L, 2);
+    int r = luaL_checkinteger(L, 3);
+    bool fill = lua_toboolean(L, 4);
+    uint16_t color = lua_color(L, 5);
+    if (fill) tft.fillCircle(x, y, r, color);
+    else tft.drawCircle(x, y, r, color);
+    return 0;
+}
+
 static int l_rect(lua_State* L) {
     int x = luaL_checkinteger(L, 1);
     int y = luaL_checkinteger(L, 2);
     int w = luaL_checkinteger(L, 3);
     int h = luaL_checkinteger(L, 4);
     bool fill = lua_toboolean(L, 5);
-    if (fill) tft.fillRect(x, y, w, h, tft_fg());
-    else tft.drawRect(x, y, w, h, tft_fg());
+    uint16_t color = lua_color(L, 6);
+    if (fill) tft.fillRect(x, y, w, h, color);
+    else tft.drawRect(x, y, w, h, color);
     return 0;
 }
 
@@ -104,6 +125,7 @@ void lua_poll() {
     luaL_openlibs(L);
     lua_register(L, "clear", l_clear);
     lua_register(L, "rect", l_rect);
+    lua_register(L, "circle", l_circle);
     lua_register(L, "text", l_text);
     lua_register(L, "tone", l_tone);
     lua_register(L, "touch", l_touch);
