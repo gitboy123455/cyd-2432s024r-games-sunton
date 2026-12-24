@@ -14,49 +14,115 @@ extern "C" {
 static bool lua_abort_requested = false;
 static const char* pending_script = nullptr;
 
+// Helper: parse named colors ("red", "green", "#FF8800") or 24-bit integer (0xRRGGBB)
+static uint16_t parse_color_arg(lua_State* L, int idx, uint16_t fallback) {
+    if (lua_isnoneornil(L, idx)) return fallback;
+
+    if (lua_type(L, idx) == LUA_TNUMBER) {
+        uint32_t hex = (uint32_t)lua_tointeger(L, idx);
+        return tft.color565((hex >> 16) & 0xFF, (hex >> 8) & 0xFF, hex & 0xFF);
+    }
+
+    const char* n = lua_tostring(L, idx);
+    if (!n || !n[0]) return fallback;
+    if (!strcasecmp(n, "fg"))      return tft_fg();
+    if (!strcasecmp(n, "bg"))      return tft_bg();
+    if (!strcasecmp(n, "black"))   return TFT_BLACK;
+    if (!strcasecmp(n, "white"))   return TFT_WHITE;
+    if (!strcasecmp(n, "red"))     return TFT_RED;
+    if (!strcasecmp(n, "green"))   return TFT_GREEN;
+    if (!strcasecmp(n, "blue"))    return TFT_BLUE;
+    if (!strcasecmp(n, "yellow"))  return TFT_YELLOW;
+    if (!strcasecmp(n, "cyan"))    return TFT_CYAN;
+    if (!strcasecmp(n, "magenta")) return TFT_MAGENTA;
+    if (!strcasecmp(n, "orange"))  return TFT_ORANGE;
+    if (!strcasecmp(n, "purple"))  return TFT_PURPLE;
+    if (!strcasecmp(n, "pink"))    return TFT_PINK;
+    if (!strcasecmp(n, "grey") || !strcasecmp(n, "gray")) return TFT_DARKGREY;
+
+    if (n[0] == '#') {
+        uint32_t hex = (uint32_t)strtoul(n + 1, nullptr, 16);
+        return tft.color565((hex >> 16) & 0xFF, (hex >> 8) & 0xFF, hex & 0xFF);
+    }
+    return fallback;
+}
+
+// Helper: unpack 16-bit RGB565 back into 8-bit R, G, B
+static void unpack565(uint16_t c, uint8_t& r, uint8_t& g, uint8_t& b) {
+    r = ((c >> 11) & 0x1F) * 255 / 31;
+    g = ((c >> 5)  & 0x3F) * 255 / 63;
+    b = (c & 0x1F)         * 255 / 31;
+}
+
+// rgb(r, g, b) -> 24-bit color integer (0xRRGGBB)
+static int l_rgb(lua_State* L) {
+    uint8_t r = constrain((int)luaL_checkinteger(L, 1), 0, 255);
+    uint8_t g = constrain((int)luaL_checkinteger(L, 2), 0, 255);
+    uint8_t b = constrain((int)luaL_checkinteger(L, 3), 0, 255);
+    lua_pushinteger(L, ((uint32_t)r << 16) | ((uint32_t)g << 8) | b);
+    return 1;
+}
+
+// mix(color1, color2, ratio) -> blends two colors (ratio 0.0 to 1.0, default 0.5)
+static int l_mix(lua_State* L) {
+    uint16_t c1 = parse_color_arg(L, 1, tft_fg());
+    uint16_t c2 = parse_color_arg(L, 2, tft_bg());
+    float ratio = (float)luaL_optnumber(L, 3, 0.5);
+    if (ratio < 0.0f) ratio = 0.0f;
+    if (ratio > 1.0f) ratio = 1.0f;
+
+    uint8_t r1, g1, b1, r2, g2, b2;
+    unpack565(c1, r1, g1, b1);
+    unpack565(c2, r2, g2, b2);
+
+    uint8_t r = (uint8_t)(r1 + (r2 - r1) * ratio);
+    uint8_t g = (uint8_t)(g1 + (g2 - g1) * ratio);
+    uint8_t b = (uint8_t)(b1 + (b2 - b1) * ratio);
+    lua_pushinteger(L, ((uint32_t)r << 16) | ((uint32_t)g << 8) | b);
+    return 1;
+}
+
+// clear([color])
 static int l_clear(lua_State* L) {
-    tft.fillRect(0, 34, 320, 206, tft_bg());
+    uint16_t color = parse_color_arg(L, 1, tft_bg());
+    tft.fillRect(0, 34, 320, 206, color);
     return 0;
 }
 
-// Optional colour name: "red", "blue", "bg"; anything else is the foreground
-static uint16_t lua_color(lua_State* L, int idx) {
-    const char* n = luaL_optstring(L, idx, "");
-    if (!strcmp(n, "red")) return TFT_RED;
-    if (!strcmp(n, "blue")) return TFT_BLUE;
-    if (!strcmp(n, "bg")) return tft_bg();
-    return tft_fg();
-}
-
+// circle(x, y, r, fill, [color])
 static int l_circle(lua_State* L) {
     int x = luaL_checkinteger(L, 1);
     int y = luaL_checkinteger(L, 2);
     int r = luaL_checkinteger(L, 3);
     bool fill = lua_toboolean(L, 4);
-    uint16_t color = lua_color(L, 5);
+    uint16_t color = parse_color_arg(L, 5, tft_fg());
     if (fill) tft.fillCircle(x, y, r, color);
     else tft.drawCircle(x, y, r, color);
     return 0;
 }
 
+// rect(x, y, w, h, fill, [color])
 static int l_rect(lua_State* L) {
     int x = luaL_checkinteger(L, 1);
     int y = luaL_checkinteger(L, 2);
     int w = luaL_checkinteger(L, 3);
     int h = luaL_checkinteger(L, 4);
     bool fill = lua_toboolean(L, 5);
-    uint16_t color = lua_color(L, 6);
+    uint16_t color = parse_color_arg(L, 6, tft_fg());
     if (fill) tft.fillRect(x, y, w, h, color);
     else tft.drawRect(x, y, w, h, color);
     return 0;
 }
 
+// text(x, y, str, [font], [fg_color], [bg_color])
 static int l_text(lua_State* L) {
     int x = luaL_checkinteger(L, 1);
     int y = luaL_checkinteger(L, 2);
     const char* s = luaL_checkstring(L, 3);
     int font = luaL_optinteger(L, 4, 2);
-    tft.setTextColor(tft_fg(), tft_bg());
+    uint16_t fg = parse_color_arg(L, 5, tft_fg());
+    uint16_t bg = parse_color_arg(L, 6, tft_bg());
+    tft.setTextColor(fg, bg);
     tft.drawString(s, x, y, font);
     return 0;
 }
@@ -173,6 +239,8 @@ void lua_poll() {
 
     lua_State* L = luaL_newstate();
     luaL_openlibs(L);
+    lua_register(L, "rgb", l_rgb);
+    lua_register(L, "mix", l_mix);
     lua_register(L, "clear", l_clear);
     lua_register(L, "rect", l_rect);
     lua_register(L, "circle", l_circle);
