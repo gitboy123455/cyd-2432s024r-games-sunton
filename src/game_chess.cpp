@@ -1,7 +1,26 @@
 #include "config.h"
 #include <ctype.h>
 
-static char chess_board[64];
+// Change this number to adjust AI difficulty:
+// 1 = ~500 Elo (instant)
+// 2 = ~950 Elo (instant)
+// 3 = ~1250 Elo (~0.5 - 2s on ESP32)
+#define AI_SEARCH_DEPTH 3
+
+// Castling bitmasks
+#define CASTLE_WK 1
+#define CASTLE_WQ 2
+#define CASTLE_BK 4
+#define CASTLE_BQ 8
+
+struct ChessState {
+    char b[64];
+    uint8_t castle;     // Bitmask of CASTLE_* rights
+    int8_t ep_sq;       // En passant target square (-1 if none)
+    uint8_t halfmoves;  // Half-moves since last capture or pawn advance (for 50-move rule)
+};
+
+static ChessState game_state;
 static int chess_sel = -1;
 static bool chess_2p = false;
 static bool chess_white_turn = true;
@@ -11,6 +30,8 @@ static lv_obj_t* chess_canvas = nullptr;
 static lv_obj_t* chess_status = nullptr;
 static lv_obj_t* chess_bar_fill = nullptr;
 static lv_obj_t* chess_bar_lbl = nullptr;
+static lv_obj_t* promo_popup = nullptr;
+static int promo_sq = -1;
 static uint8_t chess_canvas_buf[LV_CANVAS_BUF_SIZE_INDEXED_2BIT(200, 200)];
 
 static const uint16_t SPRITE_P[16] = {
@@ -71,7 +92,6 @@ static void canvas_draw_rect(int x, int y, int w, int h, uint8_t pal_idx) {
     canvas_fill_rect(x, y, 1, h, pal_idx);
     canvas_fill_rect(x + w - 1, y, 1, h, pal_idx);
 }
-
 static void draw_square_on_canvas(int idx) {
     int r = idx / 8, c = idx % 8;
     int x0 = c * 25, y0 = r * 25;
@@ -88,7 +108,7 @@ static void draw_square_on_canvas(int idx) {
         canvas_draw_rect(x0 + 2, y0 + 2, 21, 21, bg_idx == 0 ? 1 : 0);
     }
 
-    char p = chess_board[idx];
+    char p = game_state.b[idx];
     const uint16_t* spr = get_piece_sprite(p);
     if (!spr) return;
 
@@ -131,7 +151,6 @@ static int piece_value(char p) {
     }
 }
 
-// Material in tenths of a pawn, positive when White is ahead
 static int chess_material(const char b[64]) {
     int score = 0;
     for (int i = 0; i < 64; i++) {
@@ -141,18 +160,61 @@ static int chess_material(const char b[64]) {
     return score;
 }
 
-// Bar fills from the bottom with White's share
 static void chess_update_bar() {
-    int pawns = chess_material(chess_board) / 10;
+    int pawns = chess_material(game_state.b) / 10;
     int h = constrain(90 + pawns * 6, 4, 176);
     lv_obj_set_size(chess_bar_fill, 14, h);
     lv_obj_set_pos(chess_bar_fill, 285, 216 - h);
     lv_label_set_text_fmt(chess_bar_lbl, "%+d", pawns);
 }
+static bool chess_is_sq_attacked(const char b[64], int sq, bool by_white) {
+    int r2 = sq / 8, c2 = sq % 8;
+    for (int f = 0; f < 64; f++) {
+        char p = b[f];
+        if (p == '.') continue;
+        if (by_white && !isupper(p)) continue;
+        if (!by_white && !islower(p)) continue;
 
-static bool chess_pseudo_valid(const char b[64], int from, int to, bool white) {
+        int r1 = f / 8, c1 = f % 8;
+        int dr = r2 - r1, dc = c2 - c1;
+        char up = toupper(p);
+
+        if (up == 'P') {
+            int dir = by_white ? -1 : 1;
+            if (dr == dir && abs(dc) == 1) return true;
+        } else if (up == 'N') {
+            if ((abs(dr) == 2 && abs(dc) == 1) || (abs(dr) == 1 && abs(dc) == 2)) return true;
+        } else if (up == 'K') {
+            if (abs(dr) <= 1 && abs(dc) <= 1 && (dr != 0 || dc != 0)) return true;
+        } else if (up == 'R' || up == 'B' || up == 'Q') {
+            if (up == 'R' && dr != 0 && dc != 0) continue;
+            if (up == 'B' && abs(dr) != abs(dc)) continue;
+            if (up == 'Q' && dr != 0 && dc != 0 && abs(dr) != abs(dc)) continue;
+            int sr = (dr == 0) ? 0 : (dr > 0 ? 1 : -1);
+            int sc = (dc == 0) ? 0 : (dc > 0 ? 1 : -1);
+            int cr = r1 + sr, cc = c1 + sc;
+            bool blocked = false;
+            while (cr != r2 || cc != c2) {
+                if (b[cr * 8 + cc] != '.') { blocked = true; break; }
+                cr += sr; cc += sc;
+            }
+            if (!blocked) return true;
+        }
+    }
+    return false;
+}
+
+static bool chess_is_in_check(const char b[64], bool white) {
+    char king_char = white ? 'K' : 'k';
+    for (int i = 0; i < 64; i++) {
+        if (b[i] == king_char) return chess_is_sq_attacked(b, i, !white);
+    }
+    return true;
+}
+
+static bool chess_pseudo_valid(const ChessState& st, int from, int to, bool white) {
     if (from == to) return false;
-    char p = b[from], t = b[to];
+    char p = st.b[from], t = st.b[to];
     if (p == '.') return false;
     if (white && !isupper(p)) return false;
     if (!white && !islower(p)) return false;
@@ -166,13 +228,41 @@ static bool chess_pseudo_valid(const char b[64], int from, int to, bool white) {
         int dir = white ? -1 : 1;
         if (dc == 0 && dr == dir && t == '.') return true;
         if (dc == 0 && dr == 2 * dir && ((white && r1 == 6) || (!white && r1 == 1)) &&
-            t == '.' && b[from + dir * 8] == '.') return true;
+            t == '.' && st.b[from + dir * 8] == '.') return true;
         if (abs(dc) == 1 && dr == dir && t != '.') return true;
+        if (abs(dc) == 1 && dr == dir && t == '.' && to == st.ep_sq) return true;
         return false;
     }
     if (up == 'N') return (abs(dr) == 2 && abs(dc) == 1) || (abs(dr) == 1 && abs(dc) == 2);
-    if (up == 'K') return abs(dr) <= 1 && abs(dc) <= 1;
-
+    if (up == 'K') {
+        if (abs(dr) <= 1 && abs(dc) <= 1) return true;
+        if (dr == 0 && abs(dc) == 2) {
+            if (white && from == 60) {
+                if (to == 62 && (st.castle & CASTLE_WK) && st.b[61] == '.' && st.b[62] == '.' && st.b[63] == 'R') {
+                    return !chess_is_sq_attacked(st.b, 60, false) &&
+                           !chess_is_sq_attacked(st.b, 61, false) &&
+                           !chess_is_sq_attacked(st.b, 62, false);
+                }
+                if (to == 58 && (st.castle & CASTLE_WQ) && st.b[59] == '.' && st.b[58] == '.' && st.b[57] == '.' && st.b[56] == 'R') {
+                    return !chess_is_sq_attacked(st.b, 60, false) &&
+                           !chess_is_sq_attacked(st.b, 59, false) &&
+                           !chess_is_sq_attacked(st.b, 58, false);
+                }
+            } else if (!white && from == 4) {
+                if (to == 6 && (st.castle & CASTLE_BK) && st.b[5] == '.' && st.b[6] == '.' && st.b[7] == 'r') {
+                    return !chess_is_sq_attacked(st.b, 4, true) &&
+                           !chess_is_sq_attacked(st.b, 5, true) &&
+                           !chess_is_sq_attacked(st.b, 6, true);
+                }
+                if (to == 2 && (st.castle & CASTLE_BQ) && st.b[3] == '.' && st.b[2] == '.' && st.b[1] == '.' && st.b[0] == 'r') {
+                    return !chess_is_sq_attacked(st.b, 4, true) &&
+                           !chess_is_sq_attacked(st.b, 3, true) &&
+                           !chess_is_sq_attacked(st.b, 2, true);
+                }
+            }
+        }
+        return false;
+    }
     if (up == 'R' || up == 'B' || up == 'Q') {
         if (up == 'R' && dr != 0 && dc != 0) return false;
         if (up == 'B' && abs(dr) != abs(dc)) return false;
@@ -181,54 +271,84 @@ static bool chess_pseudo_valid(const char b[64], int from, int to, bool white) {
         int sc = (dc == 0) ? 0 : (dc > 0 ? 1 : -1);
         int cr = r1 + sr, cc = c1 + sc;
         while (cr != r2 || cc != c2) {
-            if (b[cr * 8 + cc] != '.') return false;
+            if (st.b[cr * 8 + cc] != '.') return false;
             cr += sr; cc += sc;
         }
         return true;
     }
     return false;
 }
+static void chess_apply(ChessState& st, int from, int to, char promo_choice = 'Q') {
+    char p = st.b[from];
+    char captured = st.b[to];
+    char up = toupper(p);
 
-static bool chess_is_in_check(const char b[64], bool white) {
-    char king_char = white ? 'K' : 'k';
-    int king_sq = -1;
-    for (int i = 0; i < 64; i++) {
-        if (b[i] == king_char) { king_sq = i; break; }
-    }
-    if (king_sq == -1) return true;
+    if (up == 'P' || captured != '.') st.halfmoves = 0;
+    else st.halfmoves++;
 
-    for (int f = 0; f < 64; f++) {
-        if (b[f] == '.') continue;
-        if (white && islower(b[f]) && chess_pseudo_valid(b, f, king_sq, false)) return true;
-        if (!white && isupper(b[f]) && chess_pseudo_valid(b, f, king_sq, true)) return true;
+    if (up == 'P' && to == st.ep_sq) {
+        int cap_sq = isupper(p) ? (to + 8) : (to - 8);
+        st.b[cap_sq] = '.';
     }
-    return false;
+
+    st.ep_sq = -1;
+    if (up == 'P' && abs(to - from) == 16) {
+        st.ep_sq = (from + to) / 2;
+    }
+
+    if (up == 'K' && abs(to - from) == 2) {
+        if (to == 62) { st.b[61] = 'R'; st.b[63] = '.'; }
+        else if (to == 58) { st.b[59] = 'R'; st.b[56] = '.'; }
+        else if (to == 6) { st.b[5] = 'r'; st.b[7] = '.'; }
+        else if (to == 2) { st.b[3] = 'r'; st.b[0] = '.'; }
+    }
+
+    if (from == 60) st.castle &= ~(CASTLE_WK | CASTLE_WQ);
+    if (from == 4)  st.castle &= ~(CASTLE_BK | CASTLE_BQ);
+    if (from == 63 || to == 63) st.castle &= ~CASTLE_WK;
+    if (from == 56 || to == 56) st.castle &= ~CASTLE_WQ;
+    if (from == 7  || to == 7)  st.castle &= ~CASTLE_BK;
+    if (from == 0  || to == 0)  st.castle &= ~CASTLE_BQ;
+
+    st.b[to] = p;
+    st.b[from] = '.';
+    if (st.b[to] == 'P' && to / 8 == 0) st.b[to] = toupper(promo_choice);
+    if (st.b[to] == 'p' && to / 8 == 7) st.b[to] = tolower(promo_choice);
 }
 
-static bool chess_is_legal_move(const char b[64], int from, int to, bool white) {
-    if (!chess_pseudo_valid(b, from, to, white)) return false;
-    char sim[64];
-    memcpy(sim, b, 64);
-    sim[to] = sim[from];
-    sim[from] = '.';
-    return !chess_is_in_check(sim, white);
+static bool chess_is_legal_move(const ChessState& st, int from, int to, bool white) {
+    if (!chess_pseudo_valid(st, from, to, white)) return false;
+    ChessState sim = st;
+    chess_apply(sim, from, to);
+    return !chess_is_in_check(sim.b, white);
 }
 
-static bool chess_has_any_legal_move(const char b[64], bool white) {
+static bool chess_has_any_legal_move(const ChessState& st, bool white) {
     for (int f = 0; f < 64; f++) {
-        if (white && !isupper(b[f])) continue;
-        if (!white && !islower(b[f])) continue;
+        if (white && !isupper(st.b[f])) continue;
+        if (!white && !islower(st.b[f])) continue;
         for (int t = 0; t < 64; t++) {
-            if (chess_is_legal_move(b, f, t, white)) return true;
+            if (chess_is_legal_move(st, f, t, white)) return true;
         }
     }
     return false;
 }
 
+static bool chess_is_insufficient_material(const char b[64]) {
+    int knights = 0, bishops = 0;
+    for (int i = 0; i < 64; i++) {
+        char up = toupper(b[i]);
+        if (up == 'P' || up == 'R' || up == 'Q') return false;
+        if (up == 'N') knights++;
+        if (up == 'B') bishops++;
+    }
+    return (knights + bishops) <= 1;
+}
+
 static void chess_update_turn_status() {
     chess_update_bar();
-    bool in_chk = chess_is_in_check(chess_board, chess_white_turn);
-    bool has_mv = chess_has_any_legal_move(chess_board, chess_white_turn);
+    bool in_chk = chess_is_in_check(game_state.b, chess_white_turn);
+    bool has_mv = chess_has_any_legal_move(game_state, chess_white_turn);
 
     if (!has_mv) {
         chess_game_over = true;
@@ -238,6 +358,18 @@ static void chess_update_turn_status() {
         } else {
             lv_label_set_text(chess_status, "STALE\nMATE!\nDRAW");
         }
+        return;
+    }
+
+    if (game_state.halfmoves >= 100) {
+        chess_game_over = true;
+        lv_label_set_text(chess_status, "50-MOVE\nRULE!\nDRAW");
+        return;
+    }
+
+    if (chess_is_insufficient_material(game_state.b)) {
+        chess_game_over = true;
+        lv_label_set_text(chess_status, "INSUFF\nMATRL!\nDRAW");
         return;
     }
 
@@ -258,61 +390,138 @@ static void chess_update_turn_status() {
     }
 }
 
-static void chess_apply(char b[64], int from, int to) {
-    b[to] = b[from];
-    b[from] = '.';
-    if (b[to] == 'P' && to / 8 == 0) b[to] = 'Q';
-    if (b[to] == 'p' && to / 8 == 7) b[to] = 'q';
-}
+static int chess_negamax(const ChessState& st, int depth, int alpha, int beta, bool white_turn) {
+    if (st.halfmoves >= 100 || chess_is_insufficient_material(st.b)) return 0;
 
-// 2-ply search: each Black move is scored by White's best reply
+    if (depth == 0) {
+        int mat = chess_material(st.b) * 10;
+        return white_turn ? mat : -mat;
+    }
+
+    int best_val = -1000000;
+    bool has_move = false;
+
+    for (int f = 0; f < 64; f++) {
+        if (white_turn && !isupper(st.b[f])) continue;
+        if (!white_turn && !islower(st.b[f])) continue;
+
+        for (int t = 0; t < 64; t++) {
+            if (!chess_is_legal_move(st, f, t, white_turn)) continue;
+            has_move = true;
+
+            ChessState sim = st;
+            chess_apply(sim, f, t);
+
+            int val = -chess_negamax(sim, depth - 1, -beta, -alpha, !white_turn);
+            if (val > best_val) best_val = val;
+            if (val > alpha) alpha = val;
+            if (alpha >= beta) return alpha;
+        }
+    }
+
+    if (!has_move) {
+        return chess_is_in_check(st.b, white_turn) ? (-100000 - depth) : 0;
+    }
+    return best_val;
+}
 static void chess_ai_move() {
     int best_score = -1000000, best_from = -1, best_to = -1;
 
     for (int f = 0; f < 64; f++) {
-        if (!islower(chess_board[f])) continue;
+        if (!islower(game_state.b[f])) continue;
         for (int t = 0; t < 64; t++) {
-            if (!chess_is_legal_move(chess_board, f, t, false)) continue;
-            char sim[64];
-            memcpy(sim, chess_board, 64);
+            if (!chess_is_legal_move(game_state, f, t, false)) continue;
+
+            ChessState sim = game_state;
             chess_apply(sim, f, t);
 
             int bonus = random(0, 3);
             if (t / 8 >= 3 && t / 8 <= 4) bonus += 2;
 
-            int worst = 1000000;
-            bool has_reply = false;
-            // Stop early once this move can no longer beat the best one
-            for (int wf = 0; wf < 64 && worst + bonus > best_score; wf++) {
-                if (!isupper(sim[wf])) continue;
-                for (int wt = 0; wt < 64 && worst + bonus > best_score; wt++) {
-                    if (!chess_is_legal_move(sim, wf, wt, true)) continue;
-                    has_reply = true;
-                    char reply[64];
-                    memcpy(reply, sim, 64);
-                    chess_apply(reply, wf, wt);
-                    int score = -chess_material(reply) * 10;
-                    // Does this reply checkmate Black?
-                    if (chess_is_in_check(reply, false) && !chess_has_any_legal_move(reply, false)) score = -100000;
-                    worst = min(worst, score);
-                }
-            }
-            if (!has_reply) worst = chess_is_in_check(sim, true) ? 100000 : 0;  // mate or stalemate
+            int score = -chess_negamax(sim, AI_SEARCH_DEPTH - 1, -1000000, 1000000, true) + bonus;
 
-            if (worst + bonus > best_score) {
-                best_score = worst + bonus;
+            if (score > best_score) {
+                best_score = score;
                 best_from = f;
                 best_to = t;
             }
         }
     }
 
-    if (best_from != -1) chess_apply(chess_board, best_from, best_to);
+    if (best_from != -1) chess_apply(game_state, best_from, best_to);
     chess_white_turn = true;
     chess_update_turn_status();
 }
+
+static void chess_finish_human_turn() {
+    chess_white_turn = !chess_white_turn;
+    chess_update_turn_status();
+    chess_redraw_all();
+
+    if (!chess_2p && !chess_white_turn && !chess_game_over) {
+        lv_refr_now(NULL);
+        delay(120);
+        chess_ai_move();
+        chess_redraw_all();
+    }
+}
+
+static void chess_promo_btn_cb(lv_event_t* e) {
+    char chosen = (char)(intptr_t)lv_event_get_user_data(e);
+    if (promo_sq >= 0 && promo_sq < 64) {
+        game_state.b[promo_sq] = chess_white_turn ? toupper(chosen) : tolower(chosen);
+    }
+    if (promo_popup) {
+        lv_obj_del(promo_popup);
+        promo_popup = nullptr;
+    }
+    promo_sq = -1;
+    hw_play_tone(800, 30);
+    chess_finish_human_turn();
+}
+
+static void chess_show_promo_popup(lv_obj_t* parent, int target_sq) {
+    promo_sq = target_sq;
+    lv_color_t bg = bw_bg();
+    lv_color_t fg = bw_fg();
+    lv_color_t pr = bw_pr();
+
+    promo_popup = lv_obj_create(parent);
+    lv_obj_remove_style_all(promo_popup);
+    lv_obj_set_size(promo_popup, 184, 54);
+    lv_obj_set_pos(promo_popup, 72, 109);
+    lv_obj_set_style_bg_color(promo_popup, bg, 0);
+    lv_obj_set_style_bg_opa(promo_popup, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_color(promo_popup, fg, 0);
+    lv_obj_set_style_border_width(promo_popup, 2, 0);
+    lv_obj_set_style_radius(promo_popup, 4, 0);
+
+    const char pieces[4] = {'Q', 'R', 'B', 'N'};
+    const char* labels[4] = {"Q", "R", "B", "N"};
+
+    for (int i = 0; i < 4; i++) {
+        lv_obj_t* btn = lv_btn_create(promo_popup);
+        lv_obj_remove_style_all(btn);
+        lv_obj_set_size(btn, 38, 38);
+        lv_obj_set_pos(btn, 8 + i * 43, 6);
+        lv_obj_set_style_bg_color(btn, bg, 0);
+        lv_obj_set_style_bg_color(btn, pr, LV_STATE_PRESSED);
+        lv_obj_set_style_bg_opa(btn, LV_OPA_COVER, 0);
+        lv_obj_set_style_border_color(btn, fg, 0);
+        lv_obj_set_style_border_width(btn, 1, 0);
+        lv_obj_set_style_radius(btn, 3, 0);
+        lv_obj_add_event_cb(btn, chess_promo_btn_cb, LV_EVENT_CLICKED, (void*)(intptr_t)pieces[i]);
+
+        lv_obj_t* lbl = lv_label_create(btn);
+        lv_label_set_text(lbl, labels[i]);
+        lv_obj_set_style_text_color(lbl, fg, 0);
+        lv_obj_set_style_text_font(lbl, &lv_font_montserrat_14, 0);
+        lv_obj_center(lbl);
+    }
+}
+
 static void chess_canvas_click_cb(lv_event_t*) {
-    if (chess_game_over) return;
+    if (chess_game_over || promo_popup != nullptr) return;
     lv_indev_t* indev = lv_indev_get_act();
     if (!indev) return;
     lv_point_t p;
@@ -323,7 +532,7 @@ static void chess_canvas_click_cb(lv_event_t*) {
     if (c < 0 || c >= 8 || r < 0 || r >= 8) return;
     int idx = r * 8 + c;
 
-    bool own_piece = chess_white_turn ? isupper(chess_board[idx]) : islower(chess_board[idx]);
+    bool own_piece = chess_white_turn ? isupper(game_state.b[idx]) : islower(game_state.b[idx]);
 
     if (chess_sel == -1) {
         if (own_piece) {
@@ -331,23 +540,17 @@ static void chess_canvas_click_cb(lv_event_t*) {
             chess_redraw_all();
         }
     } else {
-        if (chess_is_legal_move(chess_board, chess_sel, idx, chess_white_turn)) {
-            chess_board[idx] = chess_board[chess_sel];
-            if (chess_board[idx] == 'P' && idx / 8 == 0) chess_board[idx] = 'Q';
-            if (chess_board[idx] == 'p' && idx / 8 == 7) chess_board[idx] = 'q';
-            chess_board[chess_sel] = '.';
+        if (chess_is_legal_move(game_state, chess_sel, idx, chess_white_turn)) {
+            bool is_pawn_promo = (toupper(game_state.b[chess_sel]) == 'P') && (idx / 8 == 0 || idx / 8 == 7);
+            chess_apply(game_state, chess_sel, idx);
             chess_sel = -1;
             hw_play_tone(650, 25);
 
-            chess_white_turn = !chess_white_turn;
-            chess_update_turn_status();
-            chess_redraw_all();
-
-            if (!chess_2p && !chess_white_turn && !chess_game_over) {
-                lv_refr_now(NULL);  // show your move before the CPU thinks
-                delay(120);
-                chess_ai_move();
+            if (is_pawn_promo) {
                 chess_redraw_all();
+                chess_show_promo_popup(lv_obj_get_parent(chess_canvas), idx);
+            } else {
+                chess_finish_human_turn();
             }
         } else {
             chess_sel = own_piece ? idx : -1;
@@ -360,6 +563,8 @@ static void launch_chess_mode(bool two_player) {
     chess_2p = two_player;
     chess_white_turn = true;
     chess_game_over = false;
+    promo_popup = nullptr;
+    promo_sq = -1;
 
     lv_obj_t* scr = ui_create_game_header(two_player ? "CHESS (2P)" : "CHESS (1P)");
     const char* init_layout =
@@ -371,7 +576,10 @@ static void launch_chess_mode(bool two_player) {
         "........"
         "PPPPPPPP"
         "RNBQKBNR";
-    memcpy(chess_board, init_layout, 64);
+    memcpy(game_state.b, init_layout, 64);
+    game_state.castle = CASTLE_WK | CASTLE_WQ | CASTLE_BK | CASTLE_BQ;
+    game_state.ep_sq = -1;
+    game_state.halfmoves = 0;
     chess_sel = -1;
 
     chess_status = lv_label_create(scr);
