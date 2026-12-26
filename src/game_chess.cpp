@@ -1,12 +1,6 @@
 #include "config.h"
 #include <ctype.h>
 
-// Change this number to adjust AI difficulty:
-// 1 = ~500 Elo (instant)
-// 2 = ~950 Elo (instant)
-// 3 = ~1250 Elo (~0.5 - 2s on ESP32)
-#define AI_SEARCH_DEPTH 3
-
 // Castling bitmasks
 #define CASTLE_WK 1
 #define CASTLE_WQ 2
@@ -17,7 +11,38 @@ struct ChessState {
     char b[64];
     uint8_t castle;     // Bitmask of CASTLE_* rights
     int8_t ep_sq;       // En passant target square (-1 if none)
-    uint8_t halfmoves;  // Half-moves since last capture or pawn advance (for 50-move rule)
+    uint8_t halfmoves;  // Half-moves since last capture or pawn advance
+};
+
+struct BotProfile {
+    const char* name;
+    int elo;
+    uint8_t blunder_pct; // Chance (0-100%) to play a random legal move
+    int nodes;           // Micro-Max search node budget
+};
+
+// 20 Chess.com-inspired bots from Martin (250) to Li (2000)
+static const BotProfile BOT_ROSTER[20] = {
+    {"MARTIN",  250,  85, 100},
+    {"WAYNE",   325,  75, 120},
+    {"ELANI",   400,  65, 150},
+    {"ARON",    500,  55, 180},
+    {"ZARA",    600,  45, 220},
+    {"KARIM",   700,  35, 260},
+    {"MINA",    800,  25, 300},
+    {"NOAH",    900,  16, 350},
+    {"EMIR",    1000, 10, 400},
+    {"SVEN",    1100,  5, 500},
+    {"ELENA",   1200,  2, 750},
+    {"MATEO",   1300,  0, 1200},
+    {"NELSON",  1350,  0, 2000},
+    {"ANTONIO", 1450,  0, 3200},
+    {"ISABEL",  1550,  0, 5000},
+    {"ARTHUR",  1650,  0, 8000},
+    {"WALLY",   1750,  0, 13000},
+    {"JULIA",   1850,  0, 20000},
+    {"MIGUEL",  1925,  0, 30000},
+    {"LI",      2000,  0, 45000}
 };
 
 static ChessState game_state;
@@ -25,9 +50,11 @@ static int chess_sel = -1;
 static bool chess_2p = false;
 static bool chess_white_turn = true;
 static bool chess_game_over = false;
+static int ai_level = 1; // 1 to 20 (starts at Martin 250)
 
 static lv_obj_t* chess_canvas = nullptr;
 static lv_obj_t* chess_status = nullptr;
+static lv_obj_t* chess_lvl_lbl = nullptr;
 static lv_obj_t* chess_bar_fill = nullptr;
 static lv_obj_t* chess_bar_lbl = nullptr;
 static lv_obj_t* promo_popup = nullptr;
@@ -389,78 +416,228 @@ static void chess_update_turn_status() {
         }
     }
 }
+// ── Micro-Max 4.8 by H.G. Muller (ESP32 SRAM-safe + 20-Bot Elo Scaler) ──
+#define UMAX_U (1 << 11) // 2048 hash entries (~16 KB RAM)
+struct UmaxHash { int K, V; uint8_t X, Y, D; };
+static UmaxHash umax_A[UMAX_U];
 
-static int chess_negamax(const ChessState& st, int depth, int alpha, int beta, bool white_turn) {
-    if (st.halfmoves >= 100 || chess_is_insufficient_material(st.b)) return 0;
+static const int UMAX_M = 136, UMAX_S = 128, UMAX_I = 8000;
+static int umax_Q, umax_O, umax_K, umax_N, umax_R, umax_J, umax_Z, umax_k = 16;
+static int umax_node_limit = 8000;
 
-    if (depth == 0) {
-        int mat = chess_material(st.b) * 10;
-        return white_turn ? mat : -mat;
-    }
+static const int8_t umax_w[] = {0, 2, 2, 7, -1, 8, 12, 23};
+static const int8_t umax_o[] = {
+    -16, -15, -17, 0, 1, 16, 0, 1, 16, 15, 17, 0, 14, 18, 31, 33, 0,
+    7, -1, 11, 6, 8, 3, 6
+};
+static uint8_t umax_b[129];
+static int umax_T[1035];
+static bool umax_ready = false;
 
-    int best_val = -1000000;
-    bool has_move = false;
-
-    for (int f = 0; f < 64; f++) {
-        if (white_turn && !isupper(st.b[f])) continue;
-        if (!white_turn && !islower(st.b[f])) continue;
-
-        for (int t = 0; t < 64; t++) {
-            if (!chess_is_legal_move(st, f, t, white_turn)) continue;
-            has_move = true;
-
-            ChessState sim = st;
-            chess_apply(sim, f, t);
-
-            int val = -chess_negamax(sim, depth - 1, -beta, -alpha, !white_turn);
-            if (val > best_val) best_val = val;
-            if (val > alpha) alpha = val;
-            if (alpha >= beta) return alpha;
+static void umax_init_tables() {
+    if (umax_ready) return;
+    for (int i = 0; i < 8; i++) {
+        for (int j = 0; j < 8; j++) {
+            umax_b[16 * j + i + 8] = (i - 4) * (i - 4) + (j - 3.5) * (j - 3.5);
         }
     }
-
-    if (!has_move) {
-        return chess_is_in_check(st.b, white_turn) ? (-100000 - depth) : 0;
-    }
-    return best_val;
+    for (int i = UMAX_M; i < 1035; i++) umax_T[i] = random(0, 0x7FFFFF);
+    umax_ready = true;
 }
-static void chess_ai_move() {
-    int best_score = -1000000, best_from = -1, best_to = -1;
 
+static int umax_D(int q, int l, int e, int E, int z, int n) {
+    int j, r, m, v, d, h, i, F, G, V, P, f = umax_J, g = umax_Z, C, s;
+    uint8_t t, p, u, x, y, X, Y, H, B;
+    UmaxHash* a = umax_A + ((umax_J + umax_k * E) & (UMAX_U - 1));
+
+    q--;
+    umax_k ^= 24;
+    d = a->D; m = a->V; X = a->X; Y = a->Y;
+    if (a->K - umax_Z || z || !(m <= q || (X & 8 && m >= l) || (X & UMAX_S))) d = Y = 0;
+    X &= ~UMAX_M;
+
+    while (d++ < n || d < 3 || (z && umax_K == UMAX_I && ((umax_N < umax_node_limit && d < 98) || (umax_K = X, Y &= ~UMAX_M, d = 2)))) {
+        if ((++umax_N & 511) == 0) yield(); // Feed ESP32 watchdog
+        x = B = X;
+        h = Y & UMAX_S;
+        P = d < 3 ? UMAX_I : umax_D(-l, 1 - l, -e, UMAX_S, 0, d - 3);
+        m = (-P < l || umax_R > 35) ? (d > 2 ? -UMAX_I : e) : -P;
+
+        do {
+            u = umax_b[x];
+            if (u & umax_k) {
+                r = p = u & 7;
+                j = umax_o[p + 16];
+                while ((r = p > 2 && r < 0 ? -r : -umax_o[++j])) {
+                    y = x; F = G = UMAX_S;
+                    do {
+                        H = y = h ? (Y ^ h) : (y + r);
+                        if (y & UMAX_M) break;
+                        m = ((E - UMAX_S) & umax_b[E] && y - E < 2 && E - y < 2) ? UMAX_I : m;
+                        if (p < 3 && y == E) H ^= 16;
+                        t = umax_b[H];
+                        if ((t & umax_k) || (p < 3 && !((y - x) & 7) - !t)) break;
+                        i = 37 * umax_w[t & 7] + (t & 192);
+                        m = i < 0 ? UMAX_I : m;
+                        if (m >= l && d > 1) goto C_cut;
+
+                        v = d - 1 ? e : i - p;
+                        if (d - !t > 1) {
+                            v = p < 6 ? umax_b[x + 8] - umax_b[y + 8] : 0;
+                            umax_b[G] = umax_b[H] = umax_b[x] = 0;
+                            umax_b[y] = u | 32;
+                            if (!(G & UMAX_M)) { umax_b[F] = umax_k + 6; v += 50; }
+                            v -= (p - 4 || umax_R > 29) ? 0 : 20;
+                            if (p < 3) {
+                                v -= 9 * (((x - 2) & UMAX_M || umax_b[x - 2] - u) +
+                                          ((x + 2) & UMAX_M || umax_b[x + 2] - u) - 1 +
+                                          (umax_b[x ^ 16] == umax_k + 36)) -
+                                     (umax_R >> 2);
+                                V = y + r + 1;
+                                if (V & UMAX_M) {
+                                    if (umax_M - V && umax_M - y - r - 1) s = 0;
+                                    umax_b[y] |= 7;
+                                    i += 266;
+                                }
+                            }
+                            v += e + i;
+                            V = m > q ? m : q;
+                            umax_J += umax_T[x + (u << 7)] - umax_T[y + (u << 7)] - umax_T[H + (t << 7)];
+                            umax_Z += umax_T[x + (u << 7) + 128] - umax_T[y + (u << 7) + 128] - umax_T[H + (t << 7) + 128];
+                            C = d - 1 - (d > 5 && p > 2 && !t && !h);
+                            C = (umax_R > 29 || d < 3 || P - UMAX_I) ? C : d;
+                            do {
+                                s = (C > 2 || v > V) ? -umax_D(-l, -V, -v, F, 0, C) : v;
+                            } while (s > q && ++C < d);
+                            v = s;
+                            if (z && umax_K - UMAX_I && v + UMAX_I && x == umax_K && y == umax_O) {
+                                umax_Q = -e - i; umax_R -= i >> 7;
+                                return l;
+                            }
+                            umax_J = f; umax_Z = g;
+                            umax_b[G] = umax_k + 6; umax_b[F] = umax_b[y] = 0;
+                            umax_b[x] = u; umax_b[H] = t;
+                        }
+                        if (v > m) { m = v; X = x; Y = y | (UMAX_S & F); }
+                        if (h) { h = 0; goto D_next; }
+                        if ((x + r - y) || (u & 32) || (p > 2 && (p - 4 || j - 7 || umax_b[G = x + 3 ^ (r >> 1 & 7)] - umax_k - 6 || umax_b[G ^ 1] || umax_b[G ^ 2]))) {
+                            t += p < 5;
+                        } else {
+                            F = y;
+                        }
+                    } while (!t);
+                    D_next:;
+                }
+            }
+        C_cut:
+            x = (x + 9) & ~UMAX_M;
+        } while (x - B);
+
+        if (m == -UMAX_I + 1 && d > 2) m = 0;
+        if (!a->K || (a->X & UMAX_M) != UMAX_M || a->D <= d) {
+            a->K = umax_Z; a->V = m; a->D = d; umax_A->K = 0;
+            a->X = X | (8 * (m > q)) | (UMAX_S * (m < l));
+            a->Y = Y;
+        }
+    }
+    if (z) { umax_K = X; umax_O = Y & ~UMAX_M; }
+    umax_k ^= 24;
+    return m += (m < e);
+}
+
+static bool chess_pick_random_move(int& out_from, int& out_to) {
+    int count = 0;
     for (int f = 0; f < 64; f++) {
         if (!islower(game_state.b[f])) continue;
         for (int t = 0; t < 64; t++) {
-            if (!chess_is_legal_move(game_state, f, t, false)) continue;
+            if (chess_is_legal_move(game_state, f, t, false)) {
+                count++;
+                if (random(0, count) == 0) {
+                    out_from = f;
+                    out_to = t;
+                }
+            }
+        }
+    }
+    return count > 0;
+}
 
-            ChessState sim = game_state;
-            chess_apply(sim, f, t);
+static void chess_ai_move() {
+    const BotProfile& bot = BOT_ROSTER[constrain(ai_level - 1, 0, 19)];
+    int best_from = -1, best_to = -1;
 
-            int bonus = random(0, 3);
-            if (t / 8 >= 3 && t / 8 <= 4) bonus += 2;
+    // Lower Elo bots (Martin -> Elena) occasionally play random legal moves
+    if (bot.blunder_pct > 0 && random(0, 100) < bot.blunder_pct) {
+        chess_pick_random_move(best_from, best_to);
+    }
 
-            int score = -chess_negamax(sim, AI_SEARCH_DEPTH - 1, -1000000, 1000000, true) + bonus;
+    // Otherwise run Micro-Max 4.8 with the bot's node budget
+    if (best_from == -1) {
+        umax_init_tables();
+        memset(umax_A, 0, sizeof(umax_A));
 
-            if (score > best_score) {
-                best_score = score;
-                best_from = f;
-                best_to = t;
+        umax_R = 0;
+        for (int r = 0; r < 8; r++) {
+            for (int c = 0; c < 8; c++) {
+                int sq88 = r * 16 + c;
+                char p = game_state.b[r * 8 + c];
+                uint8_t code = 0;
+                bool virgin = false;
+                switch (p) {
+                    case 'P': code = 9;  virgin = (r == 6); break;
+                    case 'p': code = 18; virgin = (r == 1); break;
+                    case 'N': code = 11; break;
+                    case 'n': code = 19; break;
+                    case 'B': code = 13; break;
+                    case 'b': code = 21; break;
+                    case 'R': code = 14; virgin = ((r == 7 && c == 7 && (game_state.castle & CASTLE_WK)) || (r == 7 && c == 0 && (game_state.castle & CASTLE_WQ))); break;
+                    case 'r': code = 22; virgin = ((r == 0 && c == 7 && (game_state.castle & CASTLE_BK)) || (r == 0 && c == 0 && (game_state.castle & CASTLE_BQ))); break;
+                    case 'Q': code = 15; break;
+                    case 'q': code = 23; break;
+                    case 'K': code = 12; virgin = (r == 7 && c == 4 && (game_state.castle & (CASTLE_WK | CASTLE_WQ))); break;
+                    case 'k': code = 20; virgin = (r == 0 && c == 4 && (game_state.castle & (CASTLE_BK | CASTLE_BQ))); break;
+                }
+                if (code && !virgin) code |= 32;
+                umax_b[sq88] = code;
+                if ((code & 7) > 2 && (code & 7) != 4) umax_R += umax_w[code & 7];
+            }
+        }
+
+        int ep88 = (game_state.ep_sq >= 0) ? ((game_state.ep_sq / 8) * 16 + (game_state.ep_sq % 8)) : UMAX_S;
+        umax_node_limit = bot.nodes;
+
+        umax_k = 8;
+        umax_K = UMAX_I;
+        umax_N = 0;
+        umax_J = 1;
+        umax_Z = 1;
+        umax_D(-UMAX_I, UMAX_I, 0, ep88, 1, 2);
+
+        if (umax_K != UMAX_I && !(umax_K & UMAX_M) && !(umax_O & UMAX_M)) {
+            int f64 = (umax_K >> 4) * 8 + (umax_K & 7);
+            int t64 = (umax_O >> 4) * 8 + (umax_O & 7);
+            if (f64 >= 0 && f64 < 64 && t64 >= 0 && t64 < 64 && chess_is_legal_move(game_state, f64, t64, false)) {
+                best_from = f64;
+                best_to = t64;
             }
         }
     }
 
+    if (best_from == -1) chess_pick_random_move(best_from, best_to);
     if (best_from != -1) chess_apply(game_state, best_from, best_to);
     chess_white_turn = true;
     chess_update_turn_status();
 }
-
 static void chess_finish_human_turn() {
     chess_white_turn = !chess_white_turn;
     chess_update_turn_status();
     chess_redraw_all();
 
     if (!chess_2p && !chess_white_turn && !chess_game_over) {
+        const BotProfile& bot = BOT_ROSTER[constrain(ai_level - 1, 0, 19)];
+        lv_label_set_text_fmt(chess_status, "%s\nTHINK\n...", bot.name);
         lv_refr_now(NULL);
-        delay(120);
+        delay(50);
         chess_ai_move();
         chess_redraw_all();
     }
@@ -559,6 +736,16 @@ static void chess_canvas_click_cb(lv_event_t*) {
     }
 }
 
+static void chess_slider_cb(lv_event_t* e) {
+    lv_obj_t* slider = lv_event_get_target(e);
+    ai_level = constrain((int)lv_slider_get_value(slider), 1, 20);
+    const BotProfile& bot = BOT_ROSTER[ai_level - 1];
+    if (chess_lvl_lbl) {
+        lv_label_set_text_fmt(chess_lvl_lbl, "%s\n%d", bot.name, bot.elo);
+    }
+    hw_play_tone(450 + ai_level * 25, 15);
+}
+
 static void launch_chess_mode(bool two_player) {
     chess_2p = two_player;
     chess_white_turn = true;
@@ -586,7 +773,38 @@ static void launch_chess_mode(bool two_player) {
     lv_label_set_text(chess_status, two_player ? "WHITE\nTURN" : "YOUR\nTURN");
     lv_obj_set_style_text_color(chess_status, bw_fg(), 0);
     lv_obj_set_style_text_font(chess_status, &lv_font_montserrat_12, 0);
-    lv_obj_set_pos(chess_status, 6, 85);
+    lv_obj_set_pos(chess_status, 4, 42);
+
+    // 20-Bot Slider (Martin 250 -> Li 2000) in 1P mode
+    if (!two_player) {
+        const BotProfile& bot = BOT_ROSTER[constrain(ai_level - 1, 0, 19)];
+        chess_lvl_lbl = lv_label_create(scr);
+        lv_label_set_text_fmt(chess_lvl_lbl, "%s\n%d", bot.name, bot.elo);
+        lv_obj_set_style_text_color(chess_lvl_lbl, bw_fg(), 0);
+        lv_obj_set_style_text_font(chess_lvl_lbl, &lv_font_montserrat_12, 0);
+        lv_obj_set_pos(chess_lvl_lbl, 4, 112);
+
+        lv_obj_t* slider = lv_slider_create(scr);
+        lv_obj_remove_style_all(slider);
+        lv_obj_set_size(slider, 52, 16);
+        lv_obj_set_pos(slider, 4, 148);
+        lv_slider_set_range(slider, 1, 20);
+        lv_slider_set_value(slider, ai_level, LV_ANIM_OFF);
+
+        lv_obj_set_style_bg_color(slider, bw_bg(), LV_PART_MAIN);
+        lv_obj_set_style_bg_opa(slider, LV_OPA_COVER, LV_PART_MAIN);
+        lv_obj_set_style_border_color(slider, bw_fg(), LV_PART_MAIN);
+        lv_obj_set_style_border_width(slider, 1, LV_PART_MAIN);
+
+        lv_obj_set_style_bg_color(slider, bw_fg(), LV_PART_INDICATOR);
+        lv_obj_set_style_bg_opa(slider, LV_OPA_COVER, LV_PART_INDICATOR);
+
+        lv_obj_set_style_bg_color(slider, bw_fg(), LV_PART_KNOB);
+        lv_obj_set_style_bg_opa(slider, LV_OPA_COVER, LV_PART_KNOB);
+        lv_obj_set_style_pad_all(slider, 3, LV_PART_KNOB);
+
+        lv_obj_add_event_cb(slider, chess_slider_cb, LV_EVENT_VALUE_CHANGED, NULL);
+    }
 
     chess_canvas = lv_canvas_create(scr);
     lv_canvas_set_buffer(chess_canvas, chess_canvas_buf, 200, 200, LV_IMG_CF_INDEXED_2BIT);
