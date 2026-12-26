@@ -495,7 +495,7 @@ static int umax_D(int q, int l, int e, int E, int z, int n) {
                                      (umax_R >> 2);
                                 V = y + r + 1;
                                 if (V & UMAX_M) {
-                                    if (umax_M - V && umax_M - y - r - 1) s = 0;
+                                    if (UMAX_M - V && UMAX_M - y - r - 1) s = 0;
                                     umax_b[y] |= 7;
                                     i += 266;
                                 }
