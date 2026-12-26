@@ -416,8 +416,8 @@ static void chess_update_turn_status() {
         }
     }
 }
-// ── Micro-Max 4.8 by H.G. Muller (ESP32 SRAM-safe + 20-Bot Elo Scaler) ──
-#define UMAX_U (1 << 11) // 2048 hash entries (~16 KB RAM)
+// ── Micro-Max 4.8 by H.G. Muller (ESP32 DRAM-safe + 20-Bot Elo Scaler) ──
+#define UMAX_U (1 << 8) // 256 hash entries (~3 KB static DRAM instead of 24 KB)
 struct UmaxHash { int K, V; uint8_t X, Y, D; };
 static UmaxHash umax_A[UMAX_U];
 
@@ -431,7 +431,7 @@ static const int8_t umax_o[] = {
     7, -1, 11, 6, 8, 3, 6
 };
 static uint8_t umax_b[129];
-static int umax_T[1035];
+static int umax_T[512]; // 2 KB static DRAM
 static bool umax_ready = false;
 
 static void umax_init_tables() {
@@ -441,7 +441,7 @@ static void umax_init_tables() {
             umax_b[16 * j + i + 8] = (i - 4) * (i - 4) + (j - 3.5) * (j - 3.5);
         }
     }
-    for (int i = UMAX_M; i < 1035; i++) umax_T[i] = random(0, 0x7FFFFF);
+    for (int i = 0; i < 512; i++) umax_T[i] = random(0, 0x7FFFFF);
     umax_ready = true;
 }
 
@@ -502,8 +502,8 @@ static int umax_D(int q, int l, int e, int E, int z, int n) {
                             }
                             v += e + i;
                             V = m > q ? m : q;
-                            umax_J += umax_T[x + (u << 7)] - umax_T[y + (u << 7)] - umax_T[H + (t << 7)];
-                            umax_Z += umax_T[x + (u << 7) + 128] - umax_T[y + (u << 7) + 128] - umax_T[H + (t << 7) + 128];
+                            umax_J += umax_T[(x + (u << 7)) & 511] - umax_T[(y + (u << 7)) & 511] - umax_T[(H + (t << 7)) & 511];
+                            umax_Z += umax_T[(x + (u << 7) + 128) & 511] - umax_T[(y + (u << 7) + 128) & 511] - umax_T[(H + (t << 7) + 128) & 511];
                             C = d - 1 - (d > 5 && p > 2 && !t && !h);
                             C = (umax_R > 29 || d < 3 || P - UMAX_I) ? C : d;
                             do {
@@ -628,6 +628,7 @@ static void chess_ai_move() {
     chess_white_turn = true;
     chess_update_turn_status();
 }
+
 static void chess_finish_human_turn() {
     chess_white_turn = !chess_white_turn;
     chess_update_turn_status();
